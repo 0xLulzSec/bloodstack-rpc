@@ -132,7 +132,7 @@ open. `Registry.add` is the one-call form with those defaults,
 | --- | --- |
 | `s_any()` | any value |
 | `s_bool()` | `true` / `false` |
-| `s_int()`, `s_int_range(min, max)`, `s_int_min`, `s_int_max` | integers only; in JS these are `number`, so keep them within ±9007199254740991 |
+| `s_int()`, `s_int_range(min, max)`, `s_int_min`, `s_int_max` | integers only, enforced within the JS safe-integer range ±9007199254740991 (validation rejects wider values and registration rejects wider declared bounds; use `s_int64()` beyond that) |
 | `s_int64()`, `s_int64_range(min, max)` | full-range i64 as a canonical decimal string on the wire (`i64` in Blood, `string` in JS) |
 | `s_float()`, `s_float_range(min, max)` | finite floats; integers promote; NaN/±Inf are rejected |
 | `s_text()`, `s_text_len(min, max)` | text (100,000 chars by default); lengths count characters |
@@ -557,7 +557,7 @@ with two spaces for logs.
 ## Development
 
 ```sh
-blood test --release   # 100 tests: codec, schemas, dispatch, auth, CSRF, limits, versioning, idempotency, codegen
+blood test --release   # 107 tests: codec, schemas, dispatch, auth, CSRF, limits, versioning, idempotency, codegen
 cd examples && blood run    # demo dispatch plus the generated stubs
 blood lint
 ```

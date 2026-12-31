@@ -88,12 +88,22 @@ pub fn HttpRequest.with_header(req: HttpRequest, name: str, value: str) -> HttpR
 }
 
 fn HttpRequest.header(req: HttpRequest, name: str) -> Option<str> {
+    // Fail closed on duplicate header names that differ only by
+    // case or surrounding whitespace (`X-CSRF-Token` plus
+    // `x-csrf-token`): which one a proxy or host framework honoured
+    // is unknowable here, so neither may prove CSRF intent. The
+    // `with_header` builder normalizes names and cannot create this
+    // shape; a host stuffing the raw map can.
+    let found: Option<str> = .None
     for key in req.headers.keys_view() {
         if ascii_lower(key.trim()) == name {
-            return req.headers.get_cloned(key)
+            if found is .Some(_) {
+                return .None
+            }
+            found = req.headers.get_cloned(key)
         }
     }
-    .None
+    found
 }
 
 /// How the host authenticates, for CSRF purposes.
@@ -189,7 +199,11 @@ fn ascii_lower(s: str) -> str {
             out.push_byte(b)
         }
     }
-    out.to_str() ?? ""
+    // Bytes are a byte-exact copy of a valid str with A-Z lowered,
+    // so decode cannot fail; if it ever did, the un-lowered original
+    // fails every lowercase comparison below (fail-closed) and keeps
+    // caller identities distinct, unlike an empty-string fallback.
+    out.to_str() ?? s.clone()
 }
 
 fn is_json_content_type(content_type: str) -> bool {
@@ -286,6 +300,12 @@ pub fn Registry.handle_http(
 ) -> HttpResponse {
     if req.body.len() > r.limits.max_body_bytes {
         return http_error(413, "payload_too_large", "request body exceeds the maximum size")
+    }
+    // Cap header count before any per-header scan (CSRF proof walks
+    // the map): a host forwarding unbounded headers must not turn
+    // each request into unbounded work here.
+    if req.headers.len() > 128 {
+        return http_error(400, "bad_request", "too many headers")
     }
     let method = ascii_lower(req.method.trim())
     if method != "get" && method != "post" {

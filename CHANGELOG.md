@@ -1,8 +1,21 @@
 # Changelog
 
-## [Unreleased]
+## Unreleased
 
-## [0.2.0] - 2027-01-01
+- Audit 2026-12-31 (RPC-01..06 + Rumi P2): `s_int` now enforces the
+  JS safe-integer range in validation, registration (`schema_problem`
+  rejects wider declared bounds), and the generated Blood stub;
+  `Value.as_float` refuses Int beyond ±9007199254740991 instead of
+  rounding. Idempotency fingerprints are type-tagged, so Float 1.0
+  and Int 1 (and -0.0 vs 0.0) no longer replay for each other —
+  stored fingerprints from before this change will conflict once
+  (fail-closed) rather than replay. `idem_order` compacts stale
+  entries under expiry/replacement churn below the store caps, so
+  it stays bounded with the live store. Duplicate case-variant
+  headers (`X-CSRF-Token` + `x-csrf-token`) fail closed, header
+  count is capped at 128, long procedure names fingerprint into
+  their rate bucket, and no `to_str() ?? ""` fallback remains.
+  CI actions are SHA-pinned on ubuntu-24.04.
 
 - Audit fixes: UTF-8-boundary-safe slicing in codegen name shaping
   (`name_parts`/`snake_case`/`js_literal`), transport `ascii_lower`,
@@ -133,9 +146,7 @@
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
 
-
 ## 0.1.0
-
 
 - Typed procedure registry with name and duplicate checks.
 - Schema validation for inputs and outputs: primitives with ranges and

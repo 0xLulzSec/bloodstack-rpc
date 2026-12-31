@@ -6,6 +6,16 @@ namespace bloodstack_rpc
 fn demo_add(input: Value, _ctx: Ctx) -> Result<Value, RpcError> {
     let a = (input.get("a") ?? v_int(0)).as_int() ?? 0
     let b = (input.get("b") ?? v_int(0)).as_int() ?? 0
+    // s_int inputs are JS-safe, but their sum need not be: reject
+    // instead of overflowing i64 or emitting an unsafe integer.
+    if (b > 0 && a > 9007199254740991 - b)
+        || (b < 0 && a < -9007199254740991 - b)
+    {
+        return .Err(rpc_error(
+            "invalid_input",
+            "sum is outside the JS safe-integer range",
+        ))
+    }
     let out = v_obj()
     out.set("sum", v_int(a + b))
     .Ok(out)

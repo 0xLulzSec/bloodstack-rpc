@@ -52,11 +52,21 @@ pub fn Value.as_int(v: Value) -> Option<i64> {
     match v { .Int(n) => .Some(n), _ => .None }
 }
 
-/// Floats, with integers promoted.
+/// Floats, with integers promoted only inside the JS safe-integer
+/// range (±9007199254740991). A larger integer would round silently
+/// in f64 (9007199254740993 becomes 9007199254740992), so promotion
+/// fails closed with `.None`; carry such values as `s_int64()` text
+/// or read them with `as_int`.
 pub fn Value.as_float(v: Value) -> Option<f64> {
     match v {
         .Float(x) => .Some(x),
-        .Int(n) => .Some(n.to_f64()),
+        .Int(n) => {
+            if n > 9007199254740991 || n < -9007199254740991 {
+                .None
+            } else {
+                .Some(n.to_f64())
+            }
+        }
         _ => .None,
     }
 }
