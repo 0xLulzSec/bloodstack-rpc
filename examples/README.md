@@ -6,7 +6,7 @@ three procedures (`math.add`, `greet`, and the role-guarded
 call, and prints the generated JavaScript and Blood clients.
 
 ```sh
-blood run
+cd examples && blood run
 ```
 
 Expected dispatch output:

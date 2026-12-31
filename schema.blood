@@ -4,11 +4,14 @@ namespace bloodstack_rpc
 // schema drives runtime validation on the server and the generated
 // client stubs, so the two cannot drift apart.
 //
-// Validation collects every problem it finds (it does not stop at the
-// first) and reports each with a path: `$.user.tags[2]: expected text,
-// got int`. An `Int` schema accepts only integers; a `Float` schema
-// accepts integers too and treats them as floats. Text length limits
-// count Unicode characters, not bytes.
+// Validation collects problems with a path each: `$.user.tags[2]:
+// expected text, got int`. Collection is capped (50 by default, see
+// `validate_capped`): once the cap is hit, checking stops and a
+// truncation marker is appended, so a hostile value cannot make the
+// error list — or the work to build it — grow without bound. An `Int`
+// schema accepts only integers; a `Float` schema accepts integers too
+// and treats them as floats. Text length limits count Unicode
+// characters, not bytes.
 
 pub enum Schema {
     Any
@@ -107,14 +110,30 @@ pub fn Schema.kind(s: Schema) -> str {
 
 // ---------- validation ----------
 
-/// Validate a value against a schema. On failure the error holds every
-/// problem found, each prefixed with its path (`$` is the root).
+/// Default cap on reported validation problems.
+pub fn default_max_details() -> u64 { 50 }
+
+/// Validate a value against a schema. On failure the error holds the
+/// problems found (at most `default_max_details()` plus a truncation
+/// marker), each prefixed with its path (`$` is the root).
 pub fn validate(schema: Schema, value: Value) -> Result<(), Vec<str>> {
+    validate_capped(schema, value, default_max_details())
+}
+
+/// Validate with an explicit problem cap. Checking stops as soon as
+/// the cap is reached — a list of 100,000 bad items costs cap-many
+/// checks, not 100,000 — and the final entry says the list was
+/// truncated. A cap of 0 is treated as 1.
+pub fn validate_capped(schema: Schema, value: Value, cap: u64) -> Result<(), Vec<str>> {
+    let limit = if cap == 0 { 1 } else { cap }
     let errors = Vec.new<str>()
-    check_value(schema, value, "$", mut errors)
+    check_value(schema, value, "$", limit, mut errors)
     if errors.len() == 0 {
         .Ok(())
     } else {
+        if errors.len() >= limit {
+            errors.push("$: further problems truncated")
+        }
         .Err(errors)
     }
 }
@@ -138,7 +157,10 @@ fn char_count(s: str) -> u64 {
     n
 }
 
-fn check_value(schema: Schema, value: Value, path: str, mut errors: Vec<str>) {
+fn check_value(schema: Schema, value: Value, path: str, cap: u64, mut errors: Vec<str>) {
+    if errors.len() >= cap {
+        return
+    }
     match schema {
         .Any => {}
         .Bool => {
@@ -198,7 +220,11 @@ fn check_value(schema: Schema, value: Value, path: str, mut errors: Vec<str>) {
             } else if !values.contains(t ?? "") {
                 let shown = t ?? ""
                 let allowed = join_text(values, ", ")
-                errors.push("${path}: '${shown}' is not one of the allowed values (${allowed})")
+                if shown.len() > 64 {
+                    errors.push("${path}: value is not one of the allowed values (${allowed})")
+                } else {
+                    errors.push("${path}: '${shown}' is not one of the allowed values (${allowed})")
+                }
             }
         }
         .List { items, min_len, max_len } => {
@@ -214,7 +240,10 @@ fn check_value(schema: Schema, value: Value, path: str, mut errors: Vec<str>) {
                     errors.push("${path}: list of ${xs.len()} items is longer than the maximum ${hi}")
                 }
                 for i in 0..xs.len() {
-                    check_value(items.get(), xs[i], "${path}[${i}]", mut errors)
+                    if errors.len() >= cap {
+                        break
+                    }
+                    check_value(items.get(), xs[i], "${path}[${i}]", cap, mut errors)
                 }
             }
         }
@@ -225,23 +254,33 @@ fn check_value(schema: Schema, value: Value, path: str, mut errors: Vec<str>) {
             } else {
                 let map = obj ?? Map.new<str, Value>()
                 for f in fields {
+                    if errors.len() >= cap {
+                        break
+                    }
                     let present = map.get_cloned(f.name)
                     if present is .None {
                         if f.required {
                             errors.push("${path}.${f.name}: required field is absent")
                         }
                     } else {
-                        check_value(f.schema, present ?? .Null, "${path}.${f.name}", mut errors)
+                        check_value(f.schema, present ?? .Null, "${path}.${f.name}", cap, mut errors)
                     }
                 }
                 if strict {
                     for k in map.keys_view() {
+                        if errors.len() >= cap {
+                            break
+                        }
                         let declared = false
                         for f in fields {
                             if f.name == k { declared = true }
                         }
                         if !declared {
-                            errors.push("${path}.${k}: field is not declared in the schema")
+                            if k.len() > 64 {
+                                errors.push("${path}: a field is not declared in the schema")
+                            } else {
+                                errors.push("${path}.${k}: field is not declared in the schema")
+                            }
                         }
                     }
                 }
@@ -249,12 +288,12 @@ fn check_value(schema: Schema, value: Value, path: str, mut errors: Vec<str>) {
         }
         .Optional(inner) => {
             if !value.is_null() {
-                check_value(inner.get(), value, path, mut errors)
+                check_value(inner.get(), value, path, cap, mut errors)
             }
         }
         .Nullable(inner) => {
             if !value.is_null() {
-                check_value(inner.get(), value, path, mut errors)
+                check_value(inner.get(), value, path, cap, mut errors)
             }
         }
     }

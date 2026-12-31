@@ -54,16 +54,24 @@ fn deny_secret_hook(name: str, ctx: Ctx) -> Result<(), RpcError> {
     }
 }
 
+fn anon() -> Ctx {
+    Ctx.anonymous().with_now_ms(1000)
+}
+
+fn user_ctx(name: str, roles: Vec<str>) -> Ctx {
+    Ctx.user(name, roles).with_now_ms(1000)
+}
+
 fn test_registry() -> Registry {
     let r = Registry.new()
-    let _a = r.add("echo", s_any(), s_any(), echo_handler)
-    let _b = r.add("fail", s_any(), s_any(), fail_handler)
+    let _a = r.add_public("echo", s_any(), s_any(), echo_handler)
+    let _b = r.add_public("fail", s_any(), s_any(), fail_handler)
     let _c = r.register(procedure(
         "broken",
         s_any(),
         s_object([field("n", s_int())]),
         wrong_output_handler,
-    ))
+    ).public())
     let _d = r.register(procedure(
         "whoami",
         s_object([]),
@@ -329,24 +337,24 @@ test "register validation" {
 
 test "call success and not found" {
     let r = test_registry()
-    let env = r.call("echo", v_int(41), Ctx.anonymous())
+    let env = r.call("echo", v_int(41), anon())
     assert env.ok
     assert (env.result.as_int() ?? 0) == 41
     assert env.to_json() == "{\"ok\":true,\"result\":41}"
-    let absent = r.call("nope", v_null(), Ctx.anonymous())
+    let absent = r.call("nope", v_null(), anon())
     assert !absent.ok
     assert (absent.error ?? err_handler("x")).code == "not_found"
 }
 
 test "call invalid input collects details" {
     let r = Registry.new()
-    let _a = r.add(
+    let _a = r.add_public(
         "add",
         s_object([field("a", s_int()), field("b", s_int())]),
         s_any(),
         echo_handler,
     )
-    let env = r.call("add", must_decode("{\"a\":\"x\"}"), Ctx.anonymous())
+    let env = r.call("add", must_decode("{\"a\":\"x\"}"), anon())
     assert !env.ok
     let err = env.error ?? err_handler("x")
     assert err.code == "invalid_input"
@@ -356,7 +364,7 @@ test "call invalid input collects details" {
 
 test "call handler error passes through" {
     let r = test_registry()
-    let env = r.call("fail", v_null(), Ctx.anonymous())
+    let env = r.call("fail", v_null(), anon())
     assert !env.ok
     let err = env.error ?? err_handler("x")
     assert err.code == "quota_exceeded"
@@ -365,19 +373,19 @@ test "call handler error passes through" {
 
 test "call invalid output is caught" {
     let r = test_registry()
-    let env = r.call("broken", v_null(), Ctx.anonymous())
+    let env = r.call("broken", v_null(), anon())
     assert !env.ok
     assert (env.error ?? err_handler("x")).code == "invalid_output"
 }
 
 test "auth requirements" {
     let r = test_registry()
-    let anon = Ctx.anonymous()
-    let user = Ctx.user("ana", [])
-    let admin = Ctx.user("root", ["admin"])
-    assert (r.call("whoami", v_obj(), anon).error ?? err_handler("x")).code == "unauthorized"
+    let anon_ctx = anon()
+    let user = user_ctx("ana", [])
+    let admin = user_ctx("root", ["admin"])
+    assert (r.call("whoami", v_obj(), anon_ctx).error ?? err_handler("x")).code == "unauthorized"
     assert r.call("whoami", v_obj(), user).ok
-    assert (r.call("secret", v_obj(), anon).error ?? err_handler("x")).code == "unauthorized"
+    assert (r.call("secret", v_obj(), anon_ctx).error ?? err_handler("x")).code == "unauthorized"
     assert (r.call("secret", v_obj(), user).error ?? err_handler("x")).code == "forbidden"
     let ok = r.call("secret", v_obj(), admin)
     assert ok.ok
@@ -387,12 +395,12 @@ test "auth requirements" {
 test "auth hook can deny" {
     let r = test_registry()
     r.set_auth_hook(deny_secret_hook)
-    let admin = Ctx.user("ana", ["admin"])
+    let admin = user_ctx("ana", ["admin"])
     let denied = r.call("secret", v_obj(), admin)
     assert !denied.ok
     assert (denied.error ?? err_handler("x")).message == "the hook said no"
-    assert r.call("secret", v_obj(), Ctx.user("root", ["admin"])).ok
-    assert r.call("echo", v_int(1), Ctx.anonymous()).ok
+    assert r.call("secret", v_obj(), user_ctx("root", ["admin"])).ok
+    assert r.call("echo", v_int(1), anon()).ok
 }
 
 test "ctx helpers" {
@@ -401,12 +409,15 @@ test "ctx helpers" {
     assert ctx.has_role("editor")
     assert !ctx.has_role("owner")
     assert (ctx.meta.get_cloned("locale") ?? "") == "id"
-    assert !Ctx.anonymous().is_authenticated()
+    assert !anon().is_authenticated()
 }
 
 test "describe lists procedures" {
     let r = test_registry()
-    let described = r.describe()
+    let described = match r.describe(user_ctx("root", ["admin"])) {
+        .Ok(v) => v,
+        .Err(_) => v_null(),
+    }
     let text = encode(described)
     assert text.contains("\"name\":\"echo\"")
     assert text.contains("\"auth\":\"authenticated\"")
@@ -421,32 +432,32 @@ test "handle request with id" {
     let r = test_registry()
     let answer = r.handle(
         "{\"method\":\"echo\",\"params\":{\"x\":1},\"id\":\"req-9\"}",
-        Ctx.anonymous(),
+        anon(),
     )
     assert answer == "{\"ok\":true,\"result\":{\"x\":1},\"id\":\"req-9\"}"
 }
 
 test "handle defaults params to null" {
     let r = test_registry()
-    let answer = r.handle("{\"method\":\"echo\"}", Ctx.anonymous())
+    let answer = r.handle("{\"method\":\"echo\"}", anon())
     assert answer == "{\"ok\":true,\"result\":null}"
 }
 
 test "handle bad requests" {
     let r = test_registry()
-    let anon = Ctx.anonymous()
-    assert r.handle("not json", anon).contains("\"code\":\"bad_request\"")
-    assert r.handle("{}", anon).contains("text 'method' field")
-    assert r.handle("{\"method\":42}", anon).contains("text 'method' field")
-    assert r.handle("[]", anon).contains("must not be empty")
-    assert r.handle("42", anon).contains("\"code\":\"bad_request\"")
+    let anon_ctx = anon()
+    assert r.handle("not json", anon_ctx).contains("\"code\":\"bad_request\"")
+    assert r.handle("{}", anon_ctx).contains("text 'method' field")
+    assert r.handle("{\"method\":42}", anon_ctx).contains("text 'method' field")
+    assert r.handle("[]", anon_ctx).contains("must not be empty")
+    assert r.handle("42", anon_ctx).contains("\"code\":\"bad_request\"")
 }
 
 test "handle batch" {
     let r = test_registry()
     let answer = r.handle(
         "[{\"method\":\"echo\",\"params\":1,\"id\":1},{\"method\":\"nope\",\"id\":2}]",
-        Ctx.anonymous(),
+        anon(),
     )
     let parsed = must_decode(answer)
     assert parsed.len() == 2
@@ -456,8 +467,8 @@ test "handle batch" {
 
 test "call json" {
     let r = test_registry()
-    assert r.call_json("echo", "[1,2]", Ctx.anonymous()) == "{\"ok\":true,\"result\":[1,2]}"
-    assert r.call_json("echo", "[1,", Ctx.anonymous()).contains("bad_request")
+    assert r.call_json("echo", "[1,2]", anon()) == "{\"ok\":true,\"result\":[1,2]}"
+    assert r.call_json("echo", "[1,", anon()).contains("bad_request")
 }
 
 // ---------- code generation ----------
@@ -527,4 +538,407 @@ test "blood client generation" {
     assert src.contains("pub fn Client.users_create(c: Client, input: UsersCreateInput) -> Result<UsersCreateOutput, bloodstack_rpc.RpcError>")
     assert src.contains("pub fn Client.ping(c: Client, input: bloodstack_rpc.Value) -> Result<str, bloodstack_rpc.RpcError>")
     assert src.contains("bloodstack_rpc.v_text(\"users.create\")")
+}
+
+// ---------- secure defaults: auth ----------
+
+fn code_of(env: Envelope) -> str {
+    ((env.error ?? err_handler("x")).code).clone()
+}
+
+test "procedures deny anonymous by default" {
+    let r = Registry.new()
+    let _a = r.register(procedure("whoami", s_object([]), s_object([field("principal", s_text())]), whoami_handler))
+    let _b = r.add("also.guarded", s_object([]), s_object([field("principal", s_text())]), whoami_handler)
+    let _c = r.add_public("open", s_any(), s_any(), echo_handler)
+    assert code_of(r.call("whoami", v_obj(), anon())) == "unauthorized"
+    assert code_of(r.call("also.guarded", v_obj(), anon())) == "unauthorized"
+    assert r.call("whoami", v_obj(), user_ctx("ana", [])).ok
+    assert r.call("open", v_int(1), anon()).ok
+}
+
+test "describe is admin only" {
+    let r = test_registry()
+    match r.describe(anon()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "unauthorized",
+    }
+    match r.describe(user_ctx("ana", ["editor"])) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "forbidden",
+    }
+    match r.describe(user_ctx("root", ["admin"])) {
+        .Ok(v) => {
+            assert encode(v).contains("\"kind\":\"mutation\"")
+            assert encode(v).contains("\"cost\":1")
+        }
+        .Err(_) => assert false,
+    }
+}
+
+test "empty principal and role never authenticate" {
+    let r = test_registry()
+    let blank = Ctx.user("", ["admin"]).with_now_ms(1000)
+    let spaces = Ctx.user("   ", ["admin"]).with_now_ms(1000)
+    assert !blank.is_authenticated()
+    assert code_of(r.call("whoami", v_obj(), blank)) == "unauthorized"
+    assert code_of(r.call("secret", v_obj(), spaces)) == "unauthorized"
+    assert !Ctx.user("ana", [""]).has_role("")
+    match r.describe(blank) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "unauthorized",
+    }
+}
+
+test "invalid auth and cost rejected at registration" {
+    let r = Registry.new()
+    match r.register(procedure("a", s_any(), s_any(), echo_handler).require_role("")) {
+        .Ok(_) => assert false,
+        .Err(_) => {},
+    }
+    match r.register(procedure("b", s_any(), s_any(), echo_handler).require_any_role([])) {
+        .Ok(_) => assert false,
+        .Err(_) => {},
+    }
+    match r.register(procedure("c", s_any(), s_any(), echo_handler).require_all_roles(["ok", " "])) {
+        .Ok(_) => assert false,
+        .Err(_) => {},
+    }
+    match r.register(procedure("d", s_any(), s_any(), echo_handler).with_cost(0)) {
+        .Ok(_) => assert false,
+        .Err(_) => {},
+    }
+    assert r.count() == 0
+}
+
+test "any role and all roles" {
+    let r = Registry.new()
+    let _a = r.register(procedure("any", s_any(), s_any(), echo_handler).require_any_role(["editor", "admin"]))
+    let _b = r.register(procedure("all", s_any(), s_any(), echo_handler).require_all_roles(["editor", "admin"]))
+    assert code_of(r.call("any", v_null(), anon())) == "unauthorized"
+    assert code_of(r.call("any", v_null(), user_ctx("ana", ["viewer"]))) == "forbidden"
+    assert r.call("any", v_null(), user_ctx("ana", ["editor"])).ok
+    assert code_of(r.call("all", v_null(), user_ctx("ana", ["editor"]))) == "forbidden"
+    assert r.call("all", v_null(), user_ctx("ana", ["editor", "admin"])).ok
+    // Forbidden must not name the required role.
+    let denied = r.call("all", v_null(), user_ctx("ana", ["editor"]))
+    assert !(denied.error ?? err_handler("x")).message.contains("admin")
+}
+
+fn deny_echo_hook(name: str, _ctx: Ctx) -> Result<(), RpcError> {
+    if name == "echo" {
+        .Err(err_forbidden("echo denied"))
+    } else {
+        .Ok(())
+    }
+}
+
+fn deny_unknown_hook(name: str, _ctx: Ctx) -> Result<(), RpcError> {
+    if name == "nope" {
+        .Err(err_forbidden("probing denied"))
+    } else {
+        .Ok(())
+    }
+}
+
+test "auth hooks chain and see unknown procedures" {
+    let r = test_registry()
+    r.add_auth_hook(deny_echo_hook)
+    r.add_auth_hook(deny_unknown_hook)
+    // First hook still applies after the second is added.
+    assert code_of(r.call("echo", v_int(1), anon())) == "forbidden"
+    // Probing an unknown name hits the hook, not a bare not_found.
+    let probed = r.call("nope", v_null(), anon())
+    assert code_of(probed) == "forbidden"
+    assert (probed.error ?? err_handler("x")).message == "probing denied"
+    assert r.call("fail", v_null(), anon()).ok == false
+}
+
+// ---------- limits ----------
+
+fn small_limits() -> Limits {
+    let lim = Limits.default()
+    lim.max_body_bytes = 128
+    lim.max_batch_items = 2
+    lim.max_id_bytes = 8
+    lim.max_details = 5
+    lim.max_value_nodes = 20
+    lim
+}
+
+test "body batch and id limits" {
+    let r = test_registry()
+    match r.set_limits(small_limits()) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    let filler = ""
+    for _i in 0..200 {
+        filler.push("a")
+    }
+    let big_body = "{\"method\":\"echo\",\"params\":\"${filler}\"}"
+    assert r.handle(big_body, anon()).contains("\"code\":\"payload_too_large\"")
+    assert r.call_json("echo", "\"${filler}\"", anon())
+        .contains("\"code\":\"payload_too_large\"")
+    // Batch over the cap is rejected whole, not executed item by item.
+    let batch = r.handle(
+        "[{\"method\":\"echo\",\"params\":1},{\"method\":\"echo\",\"params\":2},{\"method\":\"echo\",\"params\":3}]",
+        anon(),
+    )
+    assert batch.contains("\"code\":\"bad_request\"")
+    assert batch.contains("exceeds the maximum")
+    assert !batch.starts_with("[")
+    // Object id and over-long text id are rejected, never echoed.
+    let obj_id = r.handle("{\"method\":\"echo\",\"params\":1,\"id\":{\"x\":1}}", anon())
+    assert obj_id.contains("\"code\":\"bad_request\"")
+    let long_id = r.handle("{\"method\":\"echo\",\"params\":1,\"id\":\"123456789\"}", anon())
+    assert long_id.contains("\"code\":\"bad_request\"")
+    assert !long_id.contains("123456789")
+    // Integer and short text ids still echo.
+    assert r.handle("{\"method\":\"echo\",\"params\":1,\"id\":7}", anon()).contains("\"id\":7")
+    // Invalid method names are not echoed back.
+    let bad_name = r.handle("{\"method\":\"bad name with spaces\"}", anon())
+    assert bad_name.contains("\"code\":\"bad_request\"")
+    assert !bad_name.contains("bad name")
+}
+
+test "invalid limits rejected and previous kept" {
+    let r = test_registry()
+    let lim = Limits.default()
+    lim.max_body_bytes = 0
+    match r.set_limits(lim) {
+        .Ok(_) => assert false,
+        .Err(_) => {},
+    }
+    assert r.limits().max_body_bytes == 1048576
+    let lim2 = Limits.default()
+    lim2.rate_window_ms = 0
+    match r.set_limits(lim2) {
+        .Ok(_) => assert false,
+        .Err(_) => {},
+    }
+}
+
+test "validation details are capped" {
+    let items = Vec.new<Value>()
+    for _i in 0..100 {
+        items.push(v_int(1))
+    }
+    match validate_capped(s_list(s_text()), v_list(items.clone()), 5) {
+        .Ok(_) => assert false,
+        .Err(problems) => {
+            assert problems.len() == 6
+            assert any_error_contains(problems, "truncated")
+        }
+    }
+    // Through dispatch, with the registry cap.
+    let r = Registry.new()
+    let _a = r.add_public("tags", s_list(s_text()), s_any(), echo_handler)
+    match r.set_limits(small_limits()) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    let env = r.call("tags", v_list(items), anon())
+    assert code_of(env) == "invalid_input"
+    assert (env.error ?? err_handler("x")).details.len() <= 6
+    // A long enum value is not echoed into the error.
+    let long_value = ""
+    for _i in 0..100 {
+        long_value.push("z")
+    }
+    let problems = errors_of(s_enum(["demo"]), v_text(long_value.clone()))
+    assert !any_error_contains(problems, long_value)
+}
+
+fn big_output_handler(_input: Value, _ctx: Ctx) -> Result<Value, RpcError> {
+    let text = ""
+    for _i in 0..100 {
+        text.push("y")
+    }
+    .Ok(v_text(text))
+}
+
+test "input and output size limits" {
+    let r = Registry.new()
+    let _a = r.add_public("echo", s_any(), s_any(), echo_handler)
+    let _b = r.register(procedure("big", s_any(), s_any(), big_output_handler).public())
+    match r.set_limits(small_limits()) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    let long_text = ""
+    for _i in 0..100 {
+        long_text.push("x")
+    }
+    assert code_of(r.call("echo", v_text(long_text), anon())) == "bad_request"
+    assert code_of(r.call("big", v_null(), anon())) == "invalid_output"
+    assert r.call("echo", v_int(1), anon()).ok
+}
+
+// ---------- rate limiting ----------
+
+fn rate_registry(max_cost: u64) -> Registry {
+    let r = Registry.new()
+    let _a = r.add_public("echo", s_any(), s_any(), echo_handler)
+    let lim = Limits.default()
+    lim.rate_max_cost = max_cost
+    lim.rate_window_ms = 60000
+    let _b = r.set_limits(lim)
+    r
+}
+
+test "rate limit denies, separates callers, and recovers" {
+    let r = rate_registry(3)
+    assert r.call("echo", v_int(1), anon()).ok
+    assert r.call("echo", v_int(1), anon()).ok
+    assert r.call("echo", v_int(1), anon()).ok
+    let denied = r.call("echo", v_int(1), anon())
+    assert code_of(denied) == "rate_limited"
+    assert (denied.error ?? err_handler("x")).retry_after_ms > 0
+    assert denied.to_json().contains("\"retry_after_ms\":")
+    // A different principal has its own bucket.
+    assert r.call("echo", v_int(1), user_ctx("ana", [])).ok
+    // The next window admits the anonymous caller again.
+    assert r.call("echo", v_int(1), Ctx.anonymous().with_now_ms(61000)).ok
+}
+
+test "rate limit counts batch items and probing" {
+    let r = rate_registry(3)
+    let answer = r.handle(
+        "[{\"method\":\"echo\",\"params\":1},{\"method\":\"echo\",\"params\":2},{\"method\":\"echo\",\"params\":3}]",
+        anon(),
+    )
+    assert must_decode(answer).len() == 3
+    assert code_of(r.call("echo", v_int(1), anon())) == "rate_limited"
+
+    let r2 = rate_registry(2)
+    assert code_of(r2.call("nope.one", v_null(), anon())) == "not_found"
+    assert code_of(r2.call("nope.two", v_null(), anon())) == "not_found"
+    // Rotating unknown names still hits the per-caller bucket.
+    assert code_of(r2.call("nope.three", v_null(), anon())) == "rate_limited"
+}
+
+test "rate limit charges procedure cost" {
+    let r = Registry.new()
+    let _a = r.register(procedure("heavy", s_any(), s_any(), echo_handler).public().with_cost(3))
+    let lim = Limits.default()
+    lim.rate_max_cost = 5
+    let _b = r.set_limits(lim)
+    assert r.call("heavy", v_null(), anon()).ok
+    assert code_of(r.call("heavy", v_null(), anon())) == "rate_limited"
+}
+
+test "rate limit needs a clock unless explicitly disabled" {
+    let r = rate_registry(10)
+    // No with_now_ms: fail closed instead of silently unlimited.
+    assert code_of(r.call("echo", v_int(1), Ctx.anonymous())) == "internal"
+    let lim = Limits.default()
+    lim.rate_max_cost = 0
+    match r.set_limits(lim) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    assert r.call("echo", v_int(1), Ctx.anonymous()).ok
+}
+
+// ---------- HTTP transport and CSRF ----------
+
+fn http_registry() -> Registry {
+    let r = Registry.new()
+    let _a = r.register(procedure("ping", s_any(), s_any(), echo_handler).public().query())
+    let _b = r.register(procedure("transfer", s_any(), s_any(), echo_handler).public())
+    let _c = r.register(procedure("whoami", s_object([]), s_object([field("principal", s_text())]), whoami_handler))
+    r
+}
+
+fn post_json(body: str) -> HttpRequest {
+    http_request("POST", "application/json", body)
+}
+
+test "http method and content type rules" {
+    let r = http_registry()
+    let bearer = http_policy_bearer()
+    // Classic CSRF shape: cross-site simple request, text/plain.
+    let simple = r.handle_http(
+        http_request("POST", "text/plain", "{\"method\":\"transfer\",\"params\":{}}"),
+        anon(), bearer.clone(), 1000,
+    )
+    assert simple.status == 415
+    assert simple.body.contains("unsupported_media_type")
+    // Mutation over GET, batch over GET, and other verbs are refused.
+    assert r.handle_http(http_request("GET", "", "{\"method\":\"transfer\"}"), anon(), bearer.clone(), 1000).status == 405
+    assert r.handle_http(http_request("GET", "", "[{\"method\":\"ping\"}]"), anon(), bearer.clone(), 1000).status == 405
+    assert r.handle_http(http_request("PUT", "application/json", "{\"method\":\"ping\"}"), anon(), bearer.clone(), 1000).status == 405
+    // Query over GET works; charset parameters and case are accepted.
+    assert r.handle_http(http_request("GET", "", "{\"method\":\"ping\",\"params\":1}"), anon(), bearer.clone(), 1000).status == 200
+    let charset = r.handle_http(
+        http_request("POST", "Application/JSON; charset=utf-8", "{\"method\":\"transfer\",\"params\":1}"),
+        anon(), bearer, 1000,
+    )
+    assert charset.status == 200
+}
+
+test "http csrf proofs for cookie auth" {
+    let r = http_registry()
+    let cookie = http_policy_cookie(["https://app.example.com"])
+    let body = "{\"method\":\"transfer\",\"params\":1}"
+    // No proof at all.
+    let bare = r.handle_http(post_json(body), anon(), cookie.clone(), 1000)
+    assert bare.status == 403
+    assert bare.body.contains("csrf_failed")
+    // Foreign origin and cross-site fetch metadata do not prove intent.
+    assert r.handle_http(post_json(body).with_origin("https://evil.example"), anon(), cookie.clone(), 1000).status == 403
+    assert r.handle_http(post_json(body).with_sec_fetch_site("cross-site"), anon(), cookie.clone(), 1000).status == 403
+    assert r.handle_http(post_json(body).with_origin("null"), anon(), cookie.clone(), 1000).status == 403
+    // Each accepted proof on its own.
+    assert r.handle_http(post_json(body).with_origin("https://app.example.com"), anon(), cookie.clone(), 1000).status == 200
+    assert r.handle_http(post_json(body).with_sec_fetch_site("same-origin"), anon(), cookie.clone(), 1000).status == 200
+    assert r.handle_http(post_json(body).with_header("X-Bloodstack-Rpc", "1"), anon(), cookie.clone(), 1000).status == 200
+    // Queries do not need a CSRF proof.
+    assert r.handle_http(http_request("GET", "", "{\"method\":\"ping\",\"params\":1}"), anon(), cookie, 1000).status == 200
+}
+
+test "http csrf token is mandatory when configured" {
+    let r = http_registry()
+    let cookie = http_policy_cookie(["https://app.example.com"]).with_csrf_token("s3cret-token")
+    let body = "{\"method\":\"transfer\",\"params\":1}"
+    // Allowlisted origin alone no longer suffices.
+    assert r.handle_http(post_json(body).with_origin("https://app.example.com"), anon(), cookie.clone(), 1000).status == 403
+    // Wrong and missing tokens fail; the right token passes.
+    assert r.handle_http(post_json(body).with_header("x-csrf-token", "wrong-token!"), anon(), cookie.clone(), 1000).status == 403
+    assert r.handle_http(post_json(body), anon(), cookie.clone(), 1000).status == 403
+    assert r.handle_http(post_json(body).with_header("x-csrf-token", "s3cret-token"), anon(), cookie, 1000).status == 200
+    // An empty configured token fails closed.
+    let broken = http_policy_cookie([]).with_csrf_token("")
+    assert r.handle_http(post_json(body).with_header("x-csrf-token", ""), anon(), broken, 1000).status == 403
+}
+
+test "http status mapping and rate limit response" {
+    let r = http_registry()
+    let bearer = http_policy_bearer()
+    assert r.handle_http(post_json("{\"method\":\"whoami\",\"params\":{}}"), anon(), bearer.clone(), 1000).status == 401
+    assert r.handle_http(post_json("{\"method\":\"nope\"}"), anon(), bearer.clone(), 1000).status == 404
+    assert r.handle_http(post_json("not json"), anon(), bearer.clone(), 1000).status == 400
+    let lim = Limits.default()
+    lim.max_body_bytes = 32
+    lim.rate_max_cost = 1
+    match r.set_limits(lim) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    assert r.handle_http(post_json("{\"method\":\"ping\",\"params\":\"aaaaaaaaaaaaaaaa\"}"), anon(), bearer.clone(), 1000).status == 413
+    assert r.handle_http(post_json("{\"method\":\"ping\"}"), anon(), bearer.clone(), 1000).status == 200
+    let limited = r.handle_http(post_json("{\"method\":\"ping\"}"), anon(), bearer, 1000)
+    assert limited.status == 429
+    assert limited.retry_after_seconds > 0
+    assert limited.body.contains("rate_limited")
+}
+
+test "js client sends csrf proof and protects headers" {
+    let js = gen_js_client(codegen_registry())
+    assert js.contains("csrfToken")
+    assert js.contains("\"x-csrf-token\": opts.csrfToken")
+    assert js.contains("\"x-bloodstack-rpc\": \"1\"")
+    assert js.contains("Object.assign({}, headers, { \"content-type\": \"application/json\"")
+    assert js.contains("credentials: opts.credentials || \"same-origin\"")
 }

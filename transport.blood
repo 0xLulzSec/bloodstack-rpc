@@ -1,0 +1,359 @@
+namespace bloodstack_rpc
+
+// The HTTP transport contract.
+//
+// `Registry.handle` takes a bare body and cannot see the HTTP method,
+// content type, or origin, so it cannot stop CSRF. Wire HTTP through
+// `Registry.handle_http` instead; it enforces, before any handler
+// runs:
+//
+//   - Body size: at most `Limits.max_body_bytes` (413 otherwise),
+//     checked before decoding.
+//   - Method: mutations and batches require POST; only procedures
+//     explicitly marked `.query()` may be served over GET (405
+//     otherwise). Unknown names count as mutations.
+//   - Content type: POST requires `application/json` (parameters such
+//     as `; charset=utf-8` allowed). This alone defeats the classic
+//     cross-site `text/plain` simple-request CSRF, which cannot set
+//     that content type without a CORS preflight.
+//   - CSRF, when the policy says auth rides on a cookie: a mutation
+//     must prove it is not a cross-site form post. If the policy
+//     carries an expected token, the `x-csrf-token` header must match
+//     it (constant-time). Otherwise one of these must hold: the
+//     `x-bloodstack-rpc` custom header is present (a cross-site simple
+//     request cannot set custom headers; the generated JS client
+//     always sends it), the `Origin` is in the policy allowlist, or
+//     `Sec-Fetch-Site` is `same-origin`. Anything else is 403
+//     `csrf_failed` and no handler runs.
+//
+// The host still owns: building `Ctx` from verified credentials (never
+// from params), setting the session cookie `SameSite=Lax` or stricter
+// plus `HttpOnly; Secure`, CORS response headers for allowlisted
+// origins, and TLS. For bearer-token auth (no ambient cookie), use
+// `http_policy_bearer()`: CSRF does not apply, but the method and
+// content-type rules still do.
+//
+// Responses map envelope codes to HTTP status; batches answer 200
+// with per-item envelopes (transport-level rejections still use their
+// own status). `retry_after_seconds` is set on 429 responses.
+
+/// One HTTP request as the host received it. Header names are matched
+/// case-insensitively; values are used as sent.
+pub struct HttpRequest {
+    pub method: str
+    pub content_type: str
+    pub origin: Option<str>
+    pub sec_fetch_site: Option<str>
+    pub headers: Map<str, str>
+    pub body: str
+}
+
+pub fn http_request(method: str, content_type: str, body: str) -> HttpRequest {
+    HttpRequest {
+        method: method.clone(),
+        content_type: content_type.clone(),
+        origin: .None,
+        sec_fetch_site: .None,
+        headers: Map.new<str, str>(),
+        body: body.clone(),
+    }
+}
+
+pub fn HttpRequest.with_origin(req: HttpRequest, origin: str) -> HttpRequest {
+    let copy = req.clone()
+    copy.origin = .Some(origin.clone())
+    copy
+}
+
+pub fn HttpRequest.with_sec_fetch_site(req: HttpRequest, site: str) -> HttpRequest {
+    let copy = req.clone()
+    copy.sec_fetch_site = .Some(site.clone())
+    copy
+}
+
+pub fn HttpRequest.with_header(req: HttpRequest, name: str, value: str) -> HttpRequest {
+    let copy = req.clone()
+    copy.headers.insert(ascii_lower(name.trim()), value.clone())
+    copy
+}
+
+fn HttpRequest.header(req: HttpRequest, name: str) -> Option<str> {
+    for key in req.headers.keys_view() {
+        if ascii_lower(key.trim()) == name {
+            return req.headers.get_cloned(key)
+        }
+    }
+    .None
+}
+
+/// How the host authenticates, for CSRF purposes.
+pub struct HttpPolicy {
+    /// True when the session rides on a cookie (ambient authority):
+    /// mutations then need a CSRF proof.
+    pub cookie_auth: bool
+    /// Exact `Origin` values allowed to make cookie-authenticated
+    /// mutations without a token or custom header, e.g.
+    /// "https://app.example.com". Empty means none.
+    pub allowed_origins: Vec<str>
+    /// Expected per-session CSRF token. When set, mutations must send
+    /// it in the `x-csrf-token` header; origin/header proofs no
+    /// longer suffice. An empty token fails closed.
+    pub csrf_token: Option<str>
+}
+
+/// Bearer/header auth: no ambient cookie, so no CSRF proof is needed.
+pub fn http_policy_bearer() -> HttpPolicy {
+    HttpPolicy {
+        cookie_auth: false,
+        allowed_origins: Vec.new<str>(),
+        csrf_token: .None,
+    }
+}
+
+/// Cookie auth with an origin allowlist (possibly empty: then only
+/// the custom header or `Sec-Fetch-Site: same-origin` proves intent).
+pub fn http_policy_cookie(allowed_origins: Vec<str>) -> HttpPolicy {
+    HttpPolicy {
+        cookie_auth: true,
+        allowed_origins: allowed_origins.clone(),
+        csrf_token: .None,
+    }
+}
+
+/// Require this exact per-session token in `x-csrf-token` on every
+/// cookie-authenticated mutation. Issue it bound to the session and
+/// rotate it on sign-in.
+pub fn HttpPolicy.with_csrf_token(policy: HttpPolicy, token: str) -> HttpPolicy {
+    let copy = policy.clone()
+    copy.csrf_token = .Some(token.clone())
+    copy
+}
+
+pub struct HttpResponse {
+    pub status: u64
+    pub body: str
+    /// Seconds for the `Retry-After` header; 0 when not rate limited.
+    pub retry_after_seconds: u64
+}
+
+fn http_error(status: u64, code: str, message: str) -> HttpResponse {
+    HttpResponse {
+        status: status,
+        body: envelope_err(rpc_error(code, message)).to_json(),
+        retry_after_seconds: 0,
+    }
+}
+
+/// HTTP status for a dispatcher/handler error code.
+pub fn http_status_for_code(code: str) -> u64 {
+    match code {
+        "bad_request" => 400,
+        "payload_too_large" => 413,
+        "unauthorized" => 401,
+        "forbidden" => 403,
+        "csrf_failed" => 403,
+        "not_found" => 404,
+        "method_not_allowed" => 405,
+        "unsupported_media_type" => 415,
+        "invalid_input" => 422,
+        "rate_limited" => 429,
+        "invalid_output" => 500,
+        "internal" => 500,
+        _ => 400,
+    }
+}
+
+fn ascii_lower(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            let head = std.bytes.Bytes.new()
+            head.push_byte(b + 32)
+            out.push(head.to_str() ?? "")
+        } else {
+            out.push(s[i..i + 1])
+        }
+    }
+    out
+}
+
+fn is_json_content_type(content_type: str) -> bool {
+    let parts = content_type.split(";")
+    if parts.len() == 0 {
+        return false
+    }
+    ascii_lower(parts[0].trim()) == "application/json"
+}
+
+/// Constant-time equality for CSRF tokens (length still leaks, which
+/// is acceptable for a fixed-format token).
+fn token_eq(expected: str, presented: str) -> bool {
+    if expected.len() == 0 || expected.len() != presented.len() {
+        return false
+    }
+    let diff: u64 = 0
+    for i in 0..expected.len() {
+        let x = expected.byte(i).to_u64()
+        let y = presented.byte(i).to_u64()
+        diff = diff + (if x == y { 0 } else { 1 })
+    }
+    diff == 0
+}
+
+fn csrf_proven(req: HttpRequest, policy: HttpPolicy) -> bool {
+    match policy.csrf_token {
+        .Some(expected) => {
+            match req.header("x-csrf-token") {
+                .Some(presented) => token_eq(expected, presented),
+                .None => false,
+            }
+        }
+        .None => {
+            match req.header("x-bloodstack-rpc") {
+                .Some(value) => {
+                    if value.trim().len() > 0 {
+                        return true
+                    }
+                }
+                .None => {}
+            }
+            match req.origin {
+                .Some(origin) => {
+                    let shown = origin.trim()
+                    if shown.len() > 0 && shown != "null" {
+                        for allowed in policy.allowed_origins {
+                            if allowed.trim() == shown {
+                                return true
+                            }
+                        }
+                    }
+                }
+                .None => {}
+            }
+            match req.sec_fetch_site {
+                .Some(site) => ascii_lower(site.trim()) == "same-origin",
+                .None => false,
+            }
+        }
+    }
+}
+
+/// Whether this decoded request must be treated as a mutation: any
+/// batch, any unknown or malformed method, and any procedure not
+/// explicitly marked `.query()`.
+fn request_is_mutation(r: Registry, request: Value) -> bool {
+    match request {
+        .List(_) => true,
+        _ => {
+            let method = request.get("method")
+            let name = (method ?? .Null).as_text() ?? ""
+            let found = r.procs.get_cloned(name)
+            match found {
+                .Some(p) => match p.kind {
+                    .Query => false,
+                    .Mutation => true,
+                },
+                .None => true,
+            }
+        }
+    }
+}
+
+/// Handle one HTTP request: transport checks first (size, method,
+/// content type, CSRF), then the same dispatch as `handle`, with
+/// `now_ms` stamped into the context for the rate limiter.
+pub fn Registry.handle_http(
+    mut r: Registry,
+    req: HttpRequest,
+    ctx: Ctx,
+    policy: HttpPolicy,
+    now_ms: u64,
+) -> HttpResponse {
+    if req.body.len() > r.limits.max_body_bytes {
+        return http_error(413, "payload_too_large", "request body exceeds the maximum size")
+    }
+    let method = ascii_lower(req.method.trim())
+    if method != "get" && method != "post" {
+        return http_error(405, "method_not_allowed", "only GET and POST are supported")
+    }
+    if method == "post" && !is_json_content_type(req.content_type) {
+        return http_error(
+            415,
+            "unsupported_media_type",
+            "POST requires Content-Type: application/json",
+        )
+    }
+    if method == "get" && req.content_type.trim().len() > 0
+        && !is_json_content_type(req.content_type) {
+        return http_error(
+            415,
+            "unsupported_media_type",
+            "GET requires Content-Type: application/json when one is sent",
+        )
+    }
+    let request = match decode(req.body) {
+        .Err(msg) => return http_error(400, "bad_request", msg),
+        .Ok(value) => value,
+    }
+    let mutation = request_is_mutation(r.clone(), request.clone())
+    if method == "get" && mutation {
+        return http_error(
+            405,
+            "method_not_allowed",
+            "mutations and batches require POST; only .query() procedures may use GET",
+        )
+    }
+    if policy.cookie_auth && mutation && !csrf_proven(req.clone(), policy.clone()) {
+        return http_error(
+            403,
+            "csrf_failed",
+            "cookie-authenticated mutations need a CSRF token, an allowlisted Origin, Sec-Fetch-Site: same-origin, or the x-bloodstack-rpc header",
+        )
+    }
+    let answer = r.handle_value(request, ctx.with_now_ms(now_ms))
+    http_response_for(answer)
+}
+
+fn http_response_for(answer: Value) -> HttpResponse {
+    match answer {
+        .List(items) => {
+            let retry_ms: u64 = 0
+            for item in items {
+                let item_retry = envelope_retry_ms(item)
+                if item_retry > retry_ms {
+                    retry_ms = item_retry
+                }
+            }
+            HttpResponse {
+                status: 200,
+                body: encode(answer),
+                retry_after_seconds: ceil_seconds(retry_ms),
+            }
+        }
+        _ => {
+            let ok = (answer.get("ok") ?? v_bool(false)).as_bool() ?? false
+            if ok {
+                HttpResponse { status: 200, body: encode(answer), retry_after_seconds: 0 }
+            } else {
+                let error = answer.get("error") ?? v_obj()
+                let code = (error.get("code") ?? v_text("internal")).as_text() ?? "internal"
+                HttpResponse {
+                    status: http_status_for_code(code),
+                    body: encode(answer),
+                    retry_after_seconds: ceil_seconds(envelope_retry_ms(answer)),
+                }
+            }
+        }
+    }
+}
+
+fn envelope_retry_ms(envelope: Value) -> u64 {
+    let error = envelope.get("error") ?? v_obj()
+    let retry = (error.get("retry_after_ms") ?? v_int(0)).as_int() ?? 0
+    if retry > 0 { retry.to_u64() } else { 0 }
+}
+
+fn ceil_seconds(ms: u64) -> u64 {
+    if ms == 0 { 0 } else { (ms + 999) / 1000 }
+}

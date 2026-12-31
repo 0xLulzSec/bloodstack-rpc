@@ -230,7 +230,10 @@ pub fn gen_js_client_at(r: Registry, url: str) -> str {
         }
     }
     out.push("\n/**\n")
-    out.push(" * @param {{url?: string, fetch?: Function, headers?: Object}} [options]\n")
+    out.push(" * @param {{url?: string, fetch?: Function, headers?: Object, csrfToken?: string, credentials?: string}} [options]\n")
+    out.push(" * csrfToken is sent as x-csrf-token for cookie-authenticated servers;\n")
+    out.push(" * content-type, x-bloodstack-rpc, and x-csrf-token cannot be overridden\n")
+    out.push(" * through headers. credentials defaults to \"same-origin\".\n")
     out.push(" */\n")
     out.push("export function createClient(options) {\n")
     out.push("  const opts = options || {};\n")
@@ -240,7 +243,8 @@ pub fn gen_js_client_at(r: Registry, url: str) -> str {
     out.push("  async function call(method, params) {\n")
     out.push("    const response = await fetchImpl(url, {\n")
     out.push("      method: \"POST\",\n")
-    out.push("      headers: Object.assign({ \"content-type\": \"application/json\" }, headers),\n")
+    out.push("      credentials: opts.credentials || \"same-origin\",\n")
+    out.push("      headers: Object.assign({}, headers, { \"content-type\": \"application/json\", \"x-bloodstack-rpc\": \"1\" }, opts.csrfToken ? { \"x-csrf-token\": opts.csrfToken } : {}),\n")
     out.push("      body: JSON.stringify({ method: method, params: params === undefined ? null : params }),\n")
     out.push("    });\n")
     out.push("    const envelope = await response.json();\n")

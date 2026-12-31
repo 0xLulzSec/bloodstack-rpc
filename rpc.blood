@@ -3,24 +3,44 @@ namespace bloodstack_rpc
 // The registry and dispatcher.
 //
 // A procedure is a name, an input schema, an output schema, an auth
-// requirement, and a handler function. Handlers are plain functions
+// requirement, a kind (query or mutation), a rate-limit cost, and a
+// handler function. Handlers are plain functions
 // (`fn(Value, Ctx) -> Result<Value, RpcError>`); Blood stored function
 // values cannot capture, so shared state belongs in globals of the
 // application or is rebuilt per call.
 //
+// Secure defaults (fail closed):
+//   - A procedure requires a signed-in caller unless `.public()` is
+//     called explicitly. Forgetting the auth builder never opens an
+//     endpoint.
+//   - A procedure is a mutation unless `.query()` is called explicitly,
+//     so the HTTP transport applies POST + CSRF rules by default.
+//   - Body size, batch size, validation-detail count, request-id size,
+//     input/output node count, and call rate are all bounded by
+//     `Limits.default()`; see `Registry.set_limits`.
+//   - Rate limiting is on by default and needs a clock: supply
+//     `ctx.with_now_ms(...)` per request (the HTTP transport does this
+//     for you), or explicitly disable it in the limits. Dispatch
+//     without a clock while rate limiting is enabled fails closed.
+//
 // Every call answers with an envelope:
 //   success: {"ok":true,"result":<value>}
 //   failure: {"ok":false,"error":{"code":...,"message":...,"details":[...]}}
-// When the request carried an `id`, the envelope echoes it.
+// When the request carried an `id` (text of at most `max_id_bytes`, or
+// an integer), the envelope echoes it; any other `id` is rejected.
 //
 // Error codes produced by the dispatcher itself:
-//   bad_request     the request JSON or its shape was not usable
-//   not_found       no procedure with that name
-//   invalid_input   the input failed its schema (details list each path)
-//   invalid_output  the handler result failed its schema
-//   unauthorized    the procedure needs a signed-in caller
-//   forbidden       the caller lacks the required role, or the auth
-//                   hook denied the call
+//   bad_request          the request JSON or its shape was not usable
+//   payload_too_large    the body exceeded `max_body_bytes`
+//   not_found            no procedure with that name
+//   invalid_input        the input failed its schema (details capped)
+//   invalid_output       the handler result failed its schema
+//   unauthorized         the procedure needs a signed-in caller
+//   forbidden            the caller lacks the required role(s), or an
+//                        auth hook denied the call
+//   rate_limited         the caller exceeded the rate limit
+//                        (`retry_after_ms` says when to retry)
+//   internal             server misconfiguration (e.g. no clock)
 // Handlers may return any code they like; `handler_error` is the
 // conventional one for an expected domain failure.
 
@@ -30,14 +50,26 @@ pub struct RpcError {
     code: str
     message: str
     details: Vec<str>
+    /// Milliseconds until a rate-limited caller may retry; 0 otherwise.
+    retry_after_ms: u64
 }
 
 pub fn rpc_error(code: str, message: str) -> RpcError {
-    RpcError { code: code.clone(), message: message.clone(), details: Vec.new<str>() }
+    RpcError {
+        code: code.clone(),
+        message: message.clone(),
+        details: Vec.new<str>(),
+        retry_after_ms: 0,
+    }
 }
 
 pub fn rpc_error_details(code: str, message: str, details: Vec<str>) -> RpcError {
-    RpcError { code: code.clone(), message: message.clone(), details: details.clone() }
+    RpcError {
+        code: code.clone(),
+        message: message.clone(),
+        details: details.clone(),
+        retry_after_ms: 0,
+    }
 }
 
 pub fn err_bad_request(message: str) -> RpcError { rpc_error("bad_request", message) }
@@ -45,6 +77,12 @@ pub fn err_not_found(message: str) -> RpcError { rpc_error("not_found", message)
 pub fn err_unauthorized(message: str) -> RpcError { rpc_error("unauthorized", message) }
 pub fn err_forbidden(message: str) -> RpcError { rpc_error("forbidden", message) }
 pub fn err_handler(message: str) -> RpcError { rpc_error("handler_error", message) }
+
+pub fn err_rate_limited(retry_after_ms: u64) -> RpcError {
+    let e = rpc_error("rate_limited", "rate limit exceeded; retry later")
+    e.retry_after_ms = retry_after_ms
+    e
+}
 
 pub fn RpcError.to_value(e: RpcError) -> Value {
     let out = v_obj()
@@ -55,46 +93,157 @@ pub fn RpcError.to_value(e: RpcError) -> Value {
         list.push(v_text(d))
     }
     out.set("details", v_list(list))
+    if e.retry_after_ms > 0 {
+        out.set("retry_after_ms", v_int(e.retry_after_ms.to_i64()))
+    }
     out
 }
 
 // ---------- caller context ----------
 
 /// Who is calling: a principal name (`.None` when anonymous), the roles
-/// granted to that principal, and free-form metadata (request id, locale,
-/// and the like) that handlers may read.
+/// granted to that principal, free-form metadata, the request time used
+/// by the rate limiter, and the remote address used to bucket
+/// anonymous callers.
+///
+/// Build `Ctx` only from credentials the host has verified (a checked
+/// session or token) — never from request params, which the caller
+/// controls. An empty or whitespace-only principal is not signed in,
+/// and an empty role never matches.
 pub struct Ctx {
     principal: Option<str>
     roles: Vec<str>
     meta: Map<str, str>
+    now_ms: Option<u64>
+    remote_addr: Option<str>
 }
 
 pub fn Ctx.anonymous() -> Ctx {
-    Ctx { principal: .None, roles: Vec.new<str>(), meta: Map.new<str, str>() }
+    Ctx {
+        principal: .None,
+        roles: Vec.new<str>(),
+        meta: Map.new<str, str>(),
+        now_ms: .None,
+        remote_addr: .None,
+    }
 }
 
 pub fn Ctx.user(principal: str, roles: Vec<str>) -> Ctx {
-    Ctx { principal: .Some(principal.clone()), roles: roles.clone(), meta: Map.new<str, str>() }
+    Ctx {
+        principal: .Some(principal.clone()),
+        roles: roles.clone(),
+        meta: Map.new<str, str>(),
+        now_ms: .None,
+        remote_addr: .None,
+    }
 }
 
-pub fn Ctx.is_authenticated(c: Ctx) -> bool { c.principal.is_some() }
+pub fn Ctx.is_authenticated(c: Ctx) -> bool {
+    match c.principal {
+        .Some(name) => name.trim().len() > 0,
+        .None => false,
+    }
+}
 
-pub fn Ctx.has_role(c: Ctx, role: str) -> bool { c.roles.contains(role) }
+pub fn Ctx.has_role(c: Ctx, role: str) -> bool {
+    role.trim().len() > 0 && c.roles.contains(role)
+}
 
 pub fn Ctx.with_meta(c: Ctx, key: str, value: str) -> Ctx {
-    let meta = c.meta.clone()
-    meta.insert(key.clone(), value.clone())
-    Ctx { principal: c.principal.clone(), roles: c.roles.clone(), meta: meta }
+    let copy = c.clone()
+    copy.meta.insert(key.clone(), value.clone())
+    copy
+}
+
+/// Stamp the request time (milliseconds, any monotonic epoch). The
+/// rate limiter requires it; the HTTP transport sets it from its
+/// `now_ms` argument.
+pub fn Ctx.with_now_ms(c: Ctx, now_ms: u64) -> Ctx {
+    let copy = c.clone()
+    copy.now_ms = .Some(now_ms)
+    copy
+}
+
+/// Record the caller's remote address (from the transport, not from
+/// caller-supplied headers unless a trusted proxy set them). Anonymous
+/// rate-limit buckets are keyed by it.
+pub fn Ctx.with_remote_addr(c: Ctx, addr: str) -> Ctx {
+    let copy = c.clone()
+    copy.remote_addr = .Some(addr.clone())
+    copy
+}
+
+// ---------- limits ----------
+
+/// Resource bounds enforced by the dispatcher. Every field has a safe
+/// default; `Registry.set_limits` validates and installs a custom set.
+pub struct Limits {
+    /// Largest request body (or `call_json` input) in bytes.
+    pub max_body_bytes: u64
+    /// Largest number of items in one batch request. A larger batch is
+    /// rejected whole: no item is executed.
+    pub max_batch_items: u64
+    /// Largest number of validation problems reported per call; extra
+    /// problems are replaced by one truncation marker.
+    pub max_details: u64
+    /// Largest request `id` text, in bytes.
+    pub max_id_bytes: u64
+    /// Largest input/output value, counted in nodes (each scalar,
+    /// list, object, and text byte counts).
+    pub max_value_nodes: u64
+    /// Rate limit: maximum total procedure cost per caller per window,
+    /// counted both per caller overall and per caller+procedure, so
+    /// rotating procedure names does not evade it. 0 disables rate
+    /// limiting (explicit opt-out; dispatch then needs no clock).
+    pub rate_max_cost: u64
+    /// Rate-limit window length in milliseconds.
+    pub rate_window_ms: u64
+}
+
+pub fn Limits.default() -> Limits {
+    Limits {
+        max_body_bytes: 1048576,
+        max_batch_items: 50,
+        max_details: 50,
+        max_id_bytes: 128,
+        max_value_nodes: 100000,
+        rate_max_cost: 600,
+        rate_window_ms: 60000,
+    }
+}
+
+fn limits_problem(l: Limits) -> Option<str> {
+    if l.max_body_bytes == 0 { return .Some("max_body_bytes must be positive") }
+    if l.max_batch_items == 0 { return .Some("max_batch_items must be positive") }
+    if l.max_details == 0 { return .Some("max_details must be positive") }
+    if l.max_id_bytes == 0 { return .Some("max_id_bytes must be positive") }
+    if l.max_value_nodes == 0 { return .Some("max_value_nodes must be positive") }
+    if l.rate_max_cost > 0 && l.rate_window_ms == 0 {
+        return .Some("rate_window_ms must be positive when rate limiting is enabled")
+    }
+    .None
 }
 
 // ---------- procedures ----------
 
 /// The auth requirement of a procedure, checked by the dispatcher after
-/// the registry-wide auth hook (when one is installed).
+/// the rate limiter and the registry-wide auth hooks.
 pub enum Auth {
     Public
     Authenticated
     Role(str)
+    /// Caller must hold at least one of these roles.
+    AnyRole(Vec<str>)
+    /// Caller must hold every one of these roles.
+    AllRoles(Vec<str>)
+}
+
+/// Whether a procedure only reads (`Query`, may be served over GET by
+/// the HTTP transport) or may change state (`Mutation`, POST + CSRF
+/// rules). The default is `Mutation`.
+pub enum ProcKind {
+    Query
+    Mutation
 }
 
 pub struct Procedure {
@@ -103,10 +252,14 @@ pub struct Procedure {
     input: Schema
     output: Schema
     auth: Auth
+    kind: ProcKind
+    cost: u64
     handler: fn(Value, Ctx) -> Result<Value, RpcError>
 }
 
-/// Build a public procedure with no description.
+/// Build a procedure. It requires a signed-in caller and counts as a
+/// mutation until `.public()` / `.query()` say otherwise — forgetting
+/// a builder fails closed, never open.
 pub fn procedure(
     name: str,
     input: Schema,
@@ -118,7 +271,9 @@ pub fn procedure(
         description: "",
         input: input.clone(),
         output: output.clone(),
-        auth: .Public,
+        auth: .Authenticated,
+        kind: .Mutation,
+        cost: 1,
         handler: handler,
     }
 }
@@ -126,6 +281,13 @@ pub fn procedure(
 pub fn Procedure.describe(p: Procedure, description: str) -> Procedure {
     let copy = p.clone()
     copy.description = description.clone()
+    copy
+}
+
+/// Explicitly allow anonymous callers.
+pub fn Procedure.public(p: Procedure) -> Procedure {
+    let copy = p.clone()
+    copy.auth = .Public
     copy
 }
 
@@ -139,6 +301,75 @@ pub fn Procedure.require_role(p: Procedure, role: str) -> Procedure {
     let copy = p.clone()
     copy.auth = .Role(role.clone())
     copy
+}
+
+/// Require at least one of `roles`.
+pub fn Procedure.require_any_role(p: Procedure, roles: Vec<str>) -> Procedure {
+    let copy = p.clone()
+    copy.auth = .AnyRole(roles.clone())
+    copy
+}
+
+/// Require every role in `roles`.
+pub fn Procedure.require_all_roles(p: Procedure, roles: Vec<str>) -> Procedure {
+    let copy = p.clone()
+    copy.auth = .AllRoles(roles.clone())
+    copy
+}
+
+/// Mark the procedure read-only: the HTTP transport may serve it over
+/// GET and does not apply CSRF rules. Only mark procedures that truly
+/// do not change state.
+pub fn Procedure.query(p: Procedure) -> Procedure {
+    let copy = p.clone()
+    copy.kind = .Query
+    copy
+}
+
+pub fn Procedure.mutation(p: Procedure) -> Procedure {
+    let copy = p.clone()
+    copy.kind = .Mutation
+    copy
+}
+
+/// Rate-limit cost of one call (1..=1000, checked at registration).
+/// Expensive procedures should cost more than 1.
+pub fn Procedure.with_cost(p: Procedure, cost: u64) -> Procedure {
+    let copy = p.clone()
+    copy.cost = cost
+    copy
+}
+
+fn valid_role_name(role: str) -> bool {
+    role.trim().len() > 0 && role.len() <= 128
+}
+
+fn auth_problem(auth: Auth) -> Option<str> {
+    match auth {
+        .Public => .None,
+        .Authenticated => .None,
+        .Role(role) => {
+            if valid_role_name(role) {
+                .None
+            } else {
+                .Some("required role must be non-empty and at most 128 bytes")
+            }
+        }
+        .AnyRole(roles) => role_list_problem(roles),
+        .AllRoles(roles) => role_list_problem(roles),
+    }
+}
+
+fn role_list_problem(roles: Vec<str>) -> Option<str> {
+    if roles.len() == 0 {
+        return .Some("role list must not be empty")
+    }
+    for role in roles {
+        if !valid_role_name(role) {
+            return .Some("each required role must be non-empty and at most 128 bytes")
+        }
+    }
+    .None
 }
 
 // ---------- envelope ----------
@@ -185,37 +416,87 @@ pub fn Envelope.to_json(e: Envelope) -> str {
 
 // ---------- registry ----------
 
-/// A set of procedures plus an optional auth hook. The hook runs before
-/// every call with the procedure name and the caller context; returning
-/// an error denies the call with that error. Use it for rate limits,
-/// tenant checks, audit logging, or a global sign-in requirement.
+struct RateBucket {
+    window_id: u64
+    count: u64
+}
+
+/// A set of procedures plus auth hooks, limits, and rate-limit state.
+/// Dispatch (`call`, `call_json`, `handle`, `handle_http`) takes the
+/// registry mutably because rate-limit buckets live in it; keep one
+/// registry per server and dispatch through it.
 pub struct Registry {
     procs: Map<str, Procedure>
     order: Vec<str>
-    hook: Option<fn(str, Ctx) -> Result<(), RpcError>>
+    hooks: Vec<fn(str, Ctx) -> Result<(), RpcError>>
+    limits: Limits
+    buckets: Map<str, RateBucket>
 }
 
 pub fn Registry.new() -> Registry {
     Registry {
         procs: Map.new<str, Procedure>(),
         order: Vec.new<str>(),
-        hook: .None,
+        hooks: Vec.new<fn(str, Ctx) -> Result<(), RpcError>>(),
+        limits: Limits.default(),
+        buckets: Map.new<str, RateBucket>(),
     }
 }
 
+/// Install custom limits. Invalid combinations (a zero bound, or rate
+/// limiting with a zero window) are rejected and the previous limits
+/// stay in force.
+pub fn Registry.set_limits(mut r: Registry, limits: Limits) -> Result<(), RpcError> {
+    match limits_problem(limits) {
+        .Some(problem) => .Err(err_bad_request("invalid limits: ${problem}")),
+        .None => {
+            r.limits = limits.clone()
+            .Ok(())
+        }
+    }
+}
+
+pub fn Registry.limits(r: Registry) -> Limits {
+    r.limits.clone()
+}
+
+/// Replace all auth hooks with one hook. Prefer `add_auth_hook` to
+/// compose several checks; this form exists for the single-hook case.
 pub fn Registry.set_auth_hook(
     mut r: Registry,
     hook: fn(str, Ctx) -> Result<(), RpcError>,
 ) {
-    r.hook = .Some(hook)
+    r.hooks = Vec.new<fn(str, Ctx) -> Result<(), RpcError>>()
+    r.hooks.push(hook)
+}
+
+/// Append an auth hook. Hooks run in registration order before every
+/// call — including calls to unknown procedures, so probing is visible
+/// to audit/tenant checks — and returning an error denies the call
+/// with that error. Hooks run after the rate limiter.
+pub fn Registry.add_auth_hook(
+    mut r: Registry,
+    hook: fn(str, Ctx) -> Result<(), RpcError>,
+) {
+    r.hooks.push(hook)
 }
 
 /// Register a procedure. Names must be non-empty, use only letters,
 /// digits, `_`, `-`, and `.`, and may not start or end with a dot.
-/// Registering the same name twice is an error, never a silent replace.
+/// Registering the same name twice is an error, never a silent
+/// replace. The auth requirement and cost are validated here too, so
+/// a misconfigured procedure fails at startup, not per request.
 pub fn Registry.register(mut r: Registry, proc: Procedure) -> Result<(), RpcError> {
     if !valid_proc_name(proc.name) {
-        return .Err(err_bad_request("invalid procedure name: '${proc.name}'"))
+        return .Err(err_bad_request("invalid procedure name"))
+    }
+    if auth_problem(proc.auth) is .Some(problem) {
+        return .Err(err_bad_request("invalid auth for procedure ${proc.name}: ${problem}"))
+    }
+    if proc.cost == 0 || proc.cost > 1000 {
+        return .Err(err_bad_request(
+            "invalid cost for procedure ${proc.name}: must be 1..=1000",
+        ))
     }
     if r.procs.contains(proc.name) {
         return .Err(err_bad_request("procedure already registered: ${proc.name}"))
@@ -225,7 +506,8 @@ pub fn Registry.register(mut r: Registry, proc: Procedure) -> Result<(), RpcErro
     .Ok(())
 }
 
-/// Convenience: register a public procedure in one call.
+/// Convenience: register a procedure requiring a signed-in caller
+/// (the default), in one call.
 pub fn Registry.add(
     mut r: Registry,
     name: str,
@@ -234,6 +516,17 @@ pub fn Registry.add(
     handler: fn(Value, Ctx) -> Result<Value, RpcError>,
 ) -> Result<(), RpcError> {
     r.register(procedure(name, input, output, handler))
+}
+
+/// Convenience: register an explicitly public procedure in one call.
+pub fn Registry.add_public(
+    mut r: Registry,
+    name: str,
+    input: Schema,
+    output: Schema,
+    handler: fn(Value, Ctx) -> Result<Value, RpcError>,
+) -> Result<(), RpcError> {
+    r.register(procedure(name, input, output, handler).public())
 }
 
 pub fn valid_proc_name(name: str) -> bool {
@@ -267,9 +560,19 @@ pub fn Registry.count(r: Registry) -> u64 {
     r.order.len()
 }
 
-/// Introspection: every procedure with its description, auth requirement,
-/// and input/output schemas as values.
-pub fn Registry.describe(r: Registry) -> Value {
+/// Introspection: every procedure with its description, auth
+/// requirement, kind, cost, and input/output schemas as a value.
+///
+/// This is a complete map of the API, including role names and
+/// schemas, so it is gated: only a signed-in caller with the `admin`
+/// role may read it. Do not serve it from a public procedure.
+pub fn Registry.describe(r: Registry, ctx: Ctx) -> Result<Value, RpcError> {
+    if !ctx.is_authenticated() {
+        return .Err(err_unauthorized("introspection needs a signed-in caller"))
+    }
+    if !ctx.has_role("admin") {
+        return .Err(err_forbidden("introspection is restricted"))
+    }
     let list = Vec.new<Value>()
     for name in r.order {
         let proc = r.procs.get_cloned(name)
@@ -278,6 +581,11 @@ pub fn Registry.describe(r: Registry) -> Value {
             item.set("name", v_text(p.name))
             item.set("description", v_text(p.description))
             item.set("auth", auth_value(p.auth))
+            item.set("kind", v_text(match p.kind {
+                .Query => "query",
+                .Mutation => "mutation",
+            }))
+            item.set("cost", v_int(p.cost.to_i64()))
             item.set("input", schema_value(p.input))
             item.set("output", schema_value(p.output))
             list.push(item)
@@ -285,7 +593,7 @@ pub fn Registry.describe(r: Registry) -> Value {
     }
     let out = v_obj()
     out.set("procedures", v_list(list))
-    out
+    .Ok(out)
 }
 
 fn auth_value(auth: Auth) -> Value {
@@ -297,46 +605,254 @@ fn auth_value(auth: Auth) -> Value {
             out.set("role", v_text(role))
             out
         }
+        .AnyRole(roles) => {
+            let out = v_obj()
+            out.set("any_role", text_list_value(roles))
+            out
+        }
+        .AllRoles(roles) => {
+            let out = v_obj()
+            out.set("all_roles", text_list_value(roles))
+            out
+        }
+    }
+}
+
+fn text_list_value(items: Vec<str>) -> Value {
+    let list = Vec.new<Value>()
+    for item in items {
+        list.push(v_text(item))
+    }
+    v_list(list)
+}
+
+// ---------- rate limiting ----------
+
+fn caller_identity(ctx: Ctx) -> str {
+    if ctx.is_authenticated() {
+        let name = ctx.principal ?? ""
+        return "u:${name.len()}:${name}"
+    }
+    match ctx.remote_addr {
+        .Some(addr) => "ip:${addr.len()}:${addr}",
+        .None => "anon",
+    }
+}
+
+/// Charge `cost` against the caller's overall and per-procedure
+/// buckets for the current window. Returns the denial envelope, or
+/// `.None` when the call may proceed. Both buckets are charged only
+/// when both admit the call.
+fn Registry.consume_rate(
+    mut r: Registry,
+    ctx: Ctx,
+    name: str,
+    cost: u64,
+    now_ms: u64,
+) -> Option<Envelope> {
+    let limits = r.limits
+    let window_id = now_ms / limits.rate_window_ms
+    let identity = caller_identity(ctx)
+    let total_key = "t|${identity}"
+    let shown_name = if name.len() > 128 { name[0..128].clone() } else { name.clone() }
+    let proc_key = "p|${identity}|${shown_name}"
+    for key in [total_key.clone(), proc_key.clone()] {
+        let bucket = r.buckets.get_cloned(key)
+        if bucket is .Some(b) {
+            if b.window_id >= window_id && b.count + cost > limits.rate_max_cost {
+                let window_end = (b.window_id + 1) * limits.rate_window_ms
+                let retry = if window_end > now_ms { window_end - now_ms } else { 1 }
+                return .Some(envelope_err(err_rate_limited(retry)))
+            }
+        }
+    }
+    for key in [total_key, proc_key] {
+        let bucket = r.buckets.get_cloned(key.clone())
+        let next = match bucket {
+            .Some(b) => {
+                if b.window_id >= window_id {
+                    RateBucket { window_id: b.window_id, count: b.count + cost }
+                } else {
+                    RateBucket { window_id: window_id, count: cost }
+                }
+            }
+            .None => RateBucket { window_id: window_id, count: cost },
+        }
+        r.buckets.insert(key.clone(), next.clone())
+    }
+    if r.buckets.len() > 4096 {
+        // Drop expired buckets so rotating identities cannot grow the
+        // map without bound.
+        let kept = Map.new<str, RateBucket>()
+        for key in r.buckets.keys_view() {
+            let bucket = r.buckets.get_cloned(key)
+            if bucket is .Some(b) {
+                if b.window_id >= window_id {
+                    kept.insert(key.clone(), b.clone())
+                }
+            }
+        }
+        r.buckets = kept
+    }
+    .None
+}
+
+// ---------- value size ----------
+
+/// True when `value` exceeds `cap` nodes. Text counts its bytes, so a
+/// single huge string cannot slip past a node count. Depth is capped
+/// at the JSON decoder's nesting limit.
+fn value_exceeds(value: Value, cap: u64) -> bool {
+    let count: u64 = 0
+    count_nodes(value, 0, cap, mut count)
+}
+
+fn count_nodes(value: Value, depth: u64, cap: u64, mut count: u64) -> bool {
+    if depth > 128 {
+        return true
+    }
+    count = count + 1
+    if count > cap {
+        return true
+    }
+    match value {
+        .Text(s) => {
+            count = count + s.len()
+            count > cap
+        }
+        .List(items) => {
+            for item in items {
+                if count_nodes(item, depth + 1, cap, mut count) {
+                    return true
+                }
+            }
+            false
+        }
+        .Object(fields) => {
+            for key in fields.keys_view() {
+                count = count + key.len()
+                if count > cap {
+                    return true
+                }
+                if count_nodes(fields.get_cloned(key) ?? .Null, depth + 1, cap, mut count) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false,
     }
 }
 
 // ---------- dispatch ----------
 
-/// Call a procedure with an already-decoded input value.
-pub fn Registry.call(r: Registry, name: str, input: Value, ctx: Ctx) -> Envelope {
-    let found = r.procs.get_cloned(name)
-    if found is .None {
-        return envelope_err(err_not_found("no such procedure: ${name}"))
+fn auth_denial(auth: Auth, ctx: Ctx) -> Option<RpcError> {
+    match auth {
+        .Public => .None,
+        .Authenticated => {
+            if ctx.is_authenticated() {
+                .None
+            } else {
+                .Some(err_unauthorized("procedure needs a signed-in caller"))
+            }
+        }
+        .Role(role) => {
+            if !ctx.is_authenticated() {
+                .Some(err_unauthorized("procedure needs a signed-in caller"))
+            } else if ctx.has_role(role) {
+                .None
+            } else {
+                .Some(err_forbidden("caller lacks the required role"))
+            }
+        }
+        .AnyRole(roles) => {
+            if !ctx.is_authenticated() {
+                .Some(err_unauthorized("procedure needs a signed-in caller"))
+            } else {
+                let held = false
+                for role in roles {
+                    if ctx.has_role(role) { held = true }
+                }
+                if held {
+                    .None
+                } else {
+                    .Some(err_forbidden("caller lacks the required role"))
+                }
+            }
+        }
+        .AllRoles(roles) => {
+            if !ctx.is_authenticated() {
+                .Some(err_unauthorized("procedure needs a signed-in caller"))
+            } else {
+                let missing = false
+                for role in roles {
+                    if !ctx.has_role(role) { missing = true }
+                }
+                if missing {
+                    .Some(err_forbidden("caller lacks the required role"))
+                } else {
+                    .None
+                }
+            }
+        }
     }
-    let proc = found ?? procedure(name, s_any(), s_any(), unreachable_handler)
-    if r.hook is .Some(hook) {
+}
+
+/// Call a procedure with an already-decoded input value.
+///
+/// Order of checks: rate limit (unknown names included, so probing is
+/// limited), auth hooks (unknown names included), existence, auth
+/// requirement, input size and schema, handler, output size and
+/// schema. Auth is always checked before input validation and before
+/// the handler runs.
+pub fn Registry.call(mut r: Registry, name: str, input: Value, ctx: Ctx) -> Envelope {
+    let found = r.procs.get_cloned(name)
+    let cost = match found {
+        .Some(p) => p.cost,
+        .None => 1,
+    }
+    if r.limits.rate_max_cost > 0 {
+        match ctx.now_ms {
+            .None => {
+                return envelope_err(rpc_error(
+                    "internal",
+                    "rate limiting needs ctx.with_now_ms(...) (or handle_http); disable it explicitly in Limits to dispatch without a clock",
+                ))
+            }
+            .Some(now_ms) => {
+                if r.consume_rate(ctx.clone(), name.clone(), cost, now_ms) is .Some(denied) {
+                    return denied
+                }
+            }
+        }
+    }
+    for hook in r.hooks {
         match hook(name.clone(), ctx.clone()) {
             .Ok(_) => {}
             .Err(e) => return envelope_err(e),
         }
     }
-    match proc.auth {
-        .Public => {}
-        .Authenticated => {
-            if !ctx.is_authenticated() {
-                return envelope_err(err_unauthorized("procedure ${name} needs a signed-in caller"))
-            }
+    if found is .None {
+        let shown = if name.len() > 128 {
+            "no such procedure".clone()
+        } else {
+            "no such procedure: ${name}"
         }
-        .Role(role) => {
-            if !ctx.is_authenticated() {
-                return envelope_err(err_unauthorized("procedure ${name} needs a signed-in caller"))
-            }
-            if !ctx.has_role(role) {
-                return envelope_err(err_forbidden("procedure ${name} needs the '${role}' role"))
-            }
-        }
+        return envelope_err(err_not_found(shown))
     }
-    match validate(proc.input, input) {
+    let proc = found ?? procedure(name, s_any(), s_any(), unreachable_handler)
+    if auth_denial(proc.auth, ctx.clone()) is .Some(denied) {
+        return envelope_err(denied)
+    }
+    if value_exceeds(input.clone(), r.limits.max_value_nodes) {
+        return envelope_err(err_bad_request("input exceeds the maximum size"))
+    }
+    match validate_capped(proc.input, input.clone(), r.limits.max_details) {
         .Ok(_) => {}
         .Err(problems) => {
             return envelope_err(rpc_error_details(
                 "invalid_input",
-                "input for ${name} failed validation",
+                "input for ${proc.name} failed validation",
                 problems,
             ))
         }
@@ -344,14 +860,23 @@ pub fn Registry.call(r: Registry, name: str, input: Value, ctx: Ctx) -> Envelope
     let handler = proc.handler
     match handler(input.clone(), ctx.clone()) {
         .Err(e) => envelope_err(e),
-        .Ok(result) => match validate(proc.output, result) {
-            .Ok(_) => envelope_ok(result),
-            .Err(problems) => envelope_err(rpc_error_details(
-                "invalid_output",
-                "output of ${name} failed validation",
-                problems,
-            )),
-        },
+        .Ok(result) => {
+            if value_exceeds(result.clone(), r.limits.max_value_nodes) {
+                envelope_err(rpc_error(
+                    "invalid_output",
+                    "output of ${proc.name} exceeds the maximum size",
+                ))
+            } else {
+                match validate_capped(proc.output, result.clone(), r.limits.max_details) {
+                    .Ok(_) => envelope_ok(result),
+                    .Err(problems) => envelope_err(rpc_error_details(
+                        "invalid_output",
+                        "output of ${proc.name} failed validation",
+                        problems,
+                    )),
+                }
+            }
+        }
     }
 }
 
@@ -360,7 +885,14 @@ fn unreachable_handler(_input: Value, _ctx: Ctx) -> Result<Value, RpcError> {
 }
 
 /// Call a procedure with JSON input text; answers envelope JSON text.
-pub fn Registry.call_json(r: Registry, name: str, input_json: str, ctx: Ctx) -> str {
+/// Input larger than `max_body_bytes` is rejected before decoding.
+pub fn Registry.call_json(mut r: Registry, name: str, input_json: str, ctx: Ctx) -> str {
+    if input_json.len() > r.limits.max_body_bytes {
+        return envelope_err(rpc_error(
+            "payload_too_large",
+            "request body exceeds the maximum size",
+        )).to_json()
+    }
     match decode(input_json) {
         .Err(msg) => envelope_err(err_bad_request(msg)).to_json(),
         .Ok(input) => r.call(name, input, ctx).to_json(),
@@ -370,25 +902,43 @@ pub fn Registry.call_json(r: Registry, name: str, input_json: str, ctx: Ctx) -> 
 /// Handle one request document and answer envelope JSON text.
 ///
 /// A request is an object: {"method":"math.add","params":{...},"id":1}.
-/// `params` defaults to null when absent; `id` is echoed when present.
-/// A top-level array is a batch: each element is handled in order and
-/// the answer is an array of envelopes. An empty batch is an error.
-pub fn Registry.handle(r: Registry, request_json: str, ctx: Ctx) -> str {
+/// `params` defaults to null when absent; `id` must be short text or
+/// an integer and is echoed when present. A top-level array is a
+/// batch: each element is handled in order (each consumes rate-limit
+/// quota) and the answer is an array of envelopes. An empty batch is
+/// an error, and a batch larger than `max_batch_items` is rejected
+/// whole without executing any item. Bodies larger than
+/// `max_body_bytes` are rejected before decoding.
+///
+/// For HTTP, use `handle_http` instead: it enforces method,
+/// content-type, and CSRF rules that a bare body cannot express.
+pub fn Registry.handle(mut r: Registry, request_json: str, ctx: Ctx) -> str {
+    if request_json.len() > r.limits.max_body_bytes {
+        return envelope_err(rpc_error(
+            "payload_too_large",
+            "request body exceeds the maximum size",
+        )).to_json()
+    }
     match decode(request_json) {
         .Err(msg) => envelope_err(err_bad_request(msg)).to_json(),
         .Ok(request) => encode(r.handle_value(request, ctx)),
     }
 }
 
-fn Registry.handle_value(r: Registry, request: Value, ctx: Ctx) -> Value {
+fn Registry.handle_value(mut r: Registry, request: Value, ctx: Ctx) -> Value {
     match request {
         .List(items) => {
             if items.len() == 0 {
                 return envelope_err(err_bad_request("a batch request must not be empty")).to_value()
             }
+            if items.len() > r.limits.max_batch_items {
+                return envelope_err(err_bad_request(
+                    "batch of ${items.len()} items exceeds the maximum of ${r.limits.max_batch_items}",
+                )).to_value()
+            }
             let answers = Vec.new<Value>()
             for item in items {
-                answers.push(r.handle_one(item, ctx))
+                answers.push(r.handle_one(item, ctx.clone()))
             }
             v_list(answers)
         }
@@ -396,17 +946,36 @@ fn Registry.handle_value(r: Registry, request: Value, ctx: Ctx) -> Value {
     }
 }
 
-fn Registry.handle_one(r: Registry, request: Value, ctx: Ctx) -> Value {
+fn Registry.handle_one(mut r: Registry, request: Value, ctx: Ctx) -> Value {
     let id = request.get("id")
+    if id is .Some(id_value) {
+        if !valid_request_id(id_value, r.limits.max_id_bytes) {
+            return envelope_err(err_bad_request(
+                "request 'id' must be an integer or text of at most ${r.limits.max_id_bytes} bytes",
+            )).to_value()
+        }
+    }
     let method = request.get("method")
     if method is .None || (method ?? .Null).as_text() is .None {
         let env = envelope_err(err_bad_request("a request needs a text 'method' field"))
         return with_optional_id(env, id).to_value()
     }
     let name = (method ?? .Null).as_text() ?? ""
+    if !valid_proc_name(name) {
+        let env = envelope_err(err_bad_request("invalid procedure name"))
+        return with_optional_id(env, id).to_value()
+    }
     let params = request.get("params") ?? .Null
     let env = r.call(name, params, ctx)
     with_optional_id(env, id).to_value()
+}
+
+fn valid_request_id(id: Value, max_id_bytes: u64) -> bool {
+    match id {
+        .Int(_) => true,
+        .Text(s) => s.len() <= max_id_bytes,
+        _ => false,
+    }
 }
 
 fn with_optional_id(env: Envelope, id: Option<Value>) -> Envelope {

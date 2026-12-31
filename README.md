@@ -251,7 +251,7 @@ non-finite float as `null` — `encode_checked` rejects those instead.
 
 ```sh
 blood test   # 39 tests: codec, schemas, dispatch, auth, codegen
-blood run    # demo dispatch plus both generated stubs
+cd examples && blood run    # demo dispatch plus both generated stubs
 blood lint
 ```
 
