@@ -41,10 +41,13 @@ pub enum Schema {
     Optional(Box<Schema>)
     /// The value may be null, but the field itself must be present.
     Nullable(Box<Schema>)
-    /// Server-side custom check. The name travels in introspection
-    /// and the schema hash; generated clients cannot run it and treat
-    /// the value as `any` (the server still enforces it).
-    Custom { name: str, check: fn(Value) -> bool }
+    /// Server-side custom check. The name and revision travel in
+    /// introspection and the schema hash; generated clients cannot
+    /// run it and treat the value as `any` (the server still
+    /// enforces it). The check function itself cannot be hashed, so
+    /// the revision is the drift signal: bump it whenever the
+    /// check's meaning changes.
+    Custom { name: str, revision: str, check: fn(Value) -> bool }
 }
 
 pub struct Field {
@@ -126,10 +129,15 @@ pub fn s_optional(inner: Schema) -> Schema { .Optional(Box.new(inner.clone())) }
 pub fn s_nullable(inner: Schema) -> Schema { .Nullable(Box.new(inner.clone())) }
 
 /// A custom server-side check (pattern, format, checksum, ...).
-/// `name` identifies it in introspection and the schema hash;
-/// generated clients treat the value as `any`.
-pub fn s_custom(name: str, check: fn(Value) -> bool) -> Schema {
-    .Custom { name: name.clone(), check: check }
+/// `name` + `revision` identify it in introspection and the schema
+/// hash; generated clients treat the value as `any`. The revision
+/// is mandatory (1..=64 bytes of letters, digits, '_', '-', '.'):
+/// a check function cannot be hashed, so swapping the function
+/// under the same name would otherwise leave the schema hash --
+/// and every generated stub -- silently unchanged. Bump the
+/// revision whenever the check's meaning changes.
+pub fn s_custom(name: str, revision: str, check: fn(Value) -> bool) -> Schema {
+    .Custom { name: name.clone(), revision: revision.clone(), check: check }
 }
 
 /// A required object field.
@@ -429,7 +437,7 @@ fn check_value(schema: Schema, value: Value, path: str, cap: u64, mut errors: Ve
                 check_value(inner.get(), value, path, cap, mut errors)
             }
         }
-        .Custom { name, check } => {
+        .Custom { name, check, .. } => {
             if value_has_non_finite(value) {
                 errors.push("${path}: non-finite floats are not valid here")
             } else if !check(value.clone()) {
@@ -556,9 +564,10 @@ pub fn schema_value(schema: Schema) -> Value {
             out.set("kind", v_text("nullable"))
             out.set("inner", schema_value(inner.get()))
         }
-        .Custom { name, .. } => {
+        .Custom { name, revision, .. } => {
             out.set("kind", v_text("custom"))
             out.set("name", v_text(name))
+            out.set("revision", v_text(revision))
         }
     }
     out
@@ -758,11 +767,13 @@ fn schema_problem_at(schema: Schema, depth: u64, in_field: bool) -> Option<str> 
                 _ => schema_problem_at(inner.get(), depth + 1, false),
             }
         }
-        .Custom { name, .. } => {
-            if valid_custom_name(name) {
-                .None
-            } else {
+        .Custom { name, revision, .. } => {
+            if !valid_custom_name(name) {
                 .Some("custom check names must be 1..=64 bytes of letters, digits, '_', '-', '.'")
+            } else if !valid_custom_name(revision) {
+                .Some("custom check revisions must be 1..=64 bytes of letters, digits, '_', '-', '.'; bump the revision when the check changes")
+            } else {
+                .None
             }
         }
     }

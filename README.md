@@ -3,7 +3,8 @@
 Typed server functions (RPC) in pure Blood. Define a procedure once — a
 name, an input schema, an output schema, an auth requirement, and a
 handler — and get runtime validation on the server plus generated,
-typed client stubs for JavaScript and Blood from the same registry.
+typed client stubs for JavaScript, TypeScript, Python, and Blood
+from the same registry.
 Stubs are stamped with the wire protocol version and a schema hash of
 the registry, so a stale stub is detected instead of drifting
 silently.
@@ -19,8 +20,7 @@ size, error-detail count, and call rate are bounded out of the box
 
 ## Install
 
-Vendor the package next to yours (or add it from its Git repository)
-and declare it in `package.blood`:
+No release tag exists yet for this package (local development version 0.2.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project, vendor it, and declare it as a path dependency in `package.blood`:
 
 ```blood
 Package {
@@ -81,7 +81,7 @@ message) where the caller is already trusted or authenticated by the
 channel.
 
 `blood run` in this package runs a demo with three procedures, a batch
-request, a denied call, and both generated stubs printed.
+request, a denied call, and the generated stubs printed.
 
 ## Procedures and handlers
 
@@ -126,7 +126,7 @@ open. `Registry.add` is the one-call form with those defaults,
 | `s_object_open([...])` | objects; undeclared input fields pass through (output extras are still pruned) |
 | `s_optional(inner)` | absent field, `null`, or `inner` (object fields only, via `opt_field`) |
 | `s_nullable(inner)` | `null` or `inner`; the field itself must be present |
-| `s_custom("name", check)` | server-side custom check (pattern/format/...); clients treat it as `any` |
+| `s_custom("name", "revision", check)` | server-side custom check (pattern/format/...); clients treat it as `any`/`unknown`; the mandatory revision is hashed (the function cannot be), so bump it when the check changes |
 
 Validation collects problems with a path each, capped at 50 by
 default (`validate_capped` takes an explicit cap; checking stops at
@@ -171,6 +171,7 @@ produces:
 | `invalid_input` | the input failed its schema; `details` lists each path (capped) |
 | `version_unsupported` | unknown wire version or a mismatched `schema_hash` |
 | `idempotency_conflict` | an idempotency key was reused with different params |
+| `idempotency_in_progress` | a shared store reports the key already executing on another instance |
 | `unauthorized` | the procedure needs a signed-in caller |
 | `forbidden` | the caller lacks the required role(s), or an auth hook denied the call |
 | `rate_limited` | the caller exceeded the rate limit; `retry_after_ms` says when to retry |
@@ -178,7 +179,16 @@ produces:
 
 The dispatcher codes above are reserved: a handler or hook returning
 one (a spoofed `unauthorized`, say) is normalized to `handler_error`
-or a generic `forbidden`. Handlers return expected domain failures
+or a generic `forbidden`. Internal errors are masked at the wire
+step itself (`RpcError.to_value`), so even a hand-built
+`envelope_err(err_internal(...))` cannot leak its message, and
+public error text has control/bidi characters stripped before it
+can reach a client log. For sensitive APIs,
+`Registry.set_minimal_error_details(true)` closes the probing
+oracle: `invalid_input` carries one generic detail (no field,
+bound, or custom-check name) and an unknown procedure answers
+exactly like a guarded one, so names, auth tiers, and schema
+bounds cannot be mapped by probing. Handlers return expected domain failures
 with their own code — `err_handler` builds the conventional
 `handler_error`, `rpc_error` / `rpc_error_details` build custom
 public ones, and their messages are sent to the client (capped), so
@@ -190,9 +200,13 @@ never put secrets in them. Anything internal goes through
 
 `Ctx` carries the caller: `Ctx.anonymous()`, or
 `Ctx.user("ana", ["admin"])`, plus free-form metadata via
-`with_meta`, the request time via `with_now_ms`, and the remote
+`with_meta`, the request time via `with_now_ms`, the remote
 address via `with_remote_addr` (used to bucket anonymous rate
-limits). Build `Ctx` only from credentials the host has verified — a
+limits), and a host-verified per-caller scope via
+`with_caller_scope` (a session/device/API-key id that tells
+anonymous callers sharing one address — NAT — apart for rate
+buckets and idempotency scopes; never copy it from request
+params or an unauthenticated header). Build `Ctx` only from credentials the host has verified — a
 checked session or token — never from request params, which the
 caller controls. An empty or whitespace-only principal is not signed
 in, and an empty role never matches.
@@ -246,16 +260,24 @@ already safe to retry. The caller must be identifiable (signed-in
 principal or `with_remote_addr`): address-less anonymous callers
 cannot be told apart, so their keys are rejected rather than
 replaying one caller's envelope to another; callers sharing one
-address (NAT) still share a scope.
+address (NAT) share a scope only when the host gives them no
+`with_caller_scope` — distinct scopes execute and replay
+independently. A concurrent duplicate under a shared store
+answers `idempotency_in_progress` (HTTP 409) instead of
+executing twice.
 A top-level array is a batch: each element is handled in order (each
 consumes rate-limit quota) and the answer is an array of per-item
 envelopes; a batch is not atomic, and each item reports its own
 outcome. An empty batch is a `bad_request`, and a batch over
 `max_batch_items` is rejected whole without executing any item. The
-total batch answer is bounded by `max_batch_response_bytes`: once
-the answers so far exceed it, remaining items are not executed and
-answer `payload_too_large`, so a small batch cannot amplify into an
-unbounded response. Requests rejected before dispatch (undecodable
+total batch answer is hard-capped by `max_batch_response_bytes`:
+an answer that would cross it is replaced by `payload_too_large`
+(its handler already ran — batch mutations should carry
+idempotency keys, whose stored envelope a retry replays) and
+remaining items are not executed, so a small batch cannot
+amplify into an unbounded response. Only the fixed-size
+per-item error envelopes owed to remaining items can sit past
+the cap. Requests rejected before dispatch (undecodable
 body, malformed shape, bad version, schema-hash mismatch,
 empty/oversized batch) are charged one rate-limit unit, so
 malformed probing is not free; auth hooks run for well-formed
@@ -318,7 +340,8 @@ response headers for allowlisted origins, and TLS.
 | `rate_window_ms` | 60,000 | rate-limit window |
 | `idempotency_ttl_ms` | 86,400,000 | how long an idempotency record is kept |
 | `max_idempotency_records` | 10,000 | stored idempotency records (oldest evicted) |
-| `max_batch_response_bytes` | 4 MiB | total batch answer size; later items then answer `payload_too_large` unexecuted |
+| `max_batch_response_bytes` | 4 MiB | hard cap on total batch answer size; the crossing answer is replaced by `payload_too_large`, later items answer it unexecuted |
+| `rate_sliding_window` | `false` | weighted sliding-window rate limiting instead of fixed windows |
 | `max_idempotency_store_bytes` | 32 MiB | total idempotency store size (oldest evicted; a larger single answer is not stored) |
 
 The rate limiter is on by default. It charges each call's cost
@@ -336,8 +359,13 @@ new bucket while it is full of current-window buckets is denied
 evicted early. Method, content-type, and CSRF rejections are
 deliberately not charged — they can be triggered cross-site with a
 victim's cookie, and charging them would let an attacker burn the
-victim's quota. The window is fixed, so a caller can burst up to
-twice `rate_max_cost` across a window boundary.
+victim's quota. The default window is fixed, so a caller can burst
+up to twice `rate_max_cost` across a window boundary; set
+`rate_sliding_window: true` for the weighted sliding-window
+counter (previous window weighted by the fraction still in the
+trailing window), which denies that boundary burst at O(1)
+memory per bucket — an approximation, exact for evenly spread
+calls.
 
 Rate limiting needs a clock: stamp each request with
 `ctx.with_now_ms(...)` (`handle_http` does it from its `now_ms`
@@ -422,6 +450,51 @@ checked for protocol version, matching id, shape, enum membership,
 int/int64/float ranges, text/list lengths, finite floats, and
 strict-object fields.
 
+## Multi-instance deployments
+
+Rate buckets and idempotency records live in the registry, so N
+instances behind a load balancer would each grant the full rate
+limit and a replay routed elsewhere would re-execute. Install a
+shared store with `Registry.set_shared_store(SharedStore { ... })`:
+host-supplied plain functions (`consume_rate`, `idem_peek`,
+`idem_claim`, `idem_complete`, `idem_release`) that must each be
+atomic in the backend (Redis Lua, a database transaction) and
+fail closed on backend errors. The claim step is what makes a
+concurrent duplicate on another instance answer
+`idempotency_in_progress` instead of executing; claims must
+expire on a short lease so a crashed instance cannot wedge a
+key. Install the store before serving traffic — local state is
+not migrated.
+
+## TypeScript declarations
+
+`gen_ts_client(registry)` returns declarations for the JS stub:
+`PROTOCOL_VERSION`/`SCHEMA_HASH` literal stamps, `RpcError`,
+`RpcClientOptions`/`RpcCallOptions`, a typed input/output alias
+per procedure (`s_int64` is `string`, enums are literal unions,
+`s_custom`/`s_any` are `unknown`, non-identifier fields are
+quoted), and an `RpcClient` interface with the same camelCase
+methods. Save it beside the JS stub with the same basename
+(`.d.ts`, or `.d.mts` next to an `.mjs` stub). The same
+collision and `then`-method checks as the JS stub apply.
+
+## Python client
+
+`gen_python_client(registry)` returns a Python 3.11+,
+standard-library-only client: `TypedDict` input/output types
+(`s_int64` is `str`, enums are `Literal` unions, optional fields
+are `NotRequired`, `s_custom`/`s_any` are `Any`), an `RpcError`
+exception, runtime input validation against the embedded
+schemas (output validation opt-in; `bool` is not an `int`,
+duplicate response keys and non-finite constants are rejected),
+protocol/schema-hash stamps, and a `Client` over a
+caller-supplied transport `Callable[[str], str]`. The stub's
+`http_transport(url, headers=..., csrf_token=..., timeout=...)`
+covers HTTP with the CSRF header rules and returns error
+envelopes instead of losing them to an HTTP exception.
+Procedure names become snake_case methods (Python keywords gain
+a trailing `_`), each taking an optional `idempotency_key=`.
+
 ## JSON codec
 
 `decode` / `encode` work on the `Value` type (`Null`, `Bool`, `Int`,
@@ -446,7 +519,13 @@ with two spaces for logs.
 - No streaming, subscriptions, or file uploads: one request document,
   one envelope document (batches included).
 - `s_custom` checks run only on the server; generated clients treat
-  the value as `any`. There is no built-in pattern/format library.
+  the value as `any`/`unknown`. The check function cannot be
+  hashed, so the mandatory revision is the drift signal — forget
+  to bump it and the schema hash will not notice a changed check.
+  There is no built-in pattern/format library.
+- The shared store is an interface, not a backend: atomicity,
+  claim leases, and fail-closed behaviour on backend errors are
+  the host implementation's contract (see `SharedStore`).
 - Compatibility policy: adding an optional input field or a new
   procedure is safe for old stubs; removing/renaming a field,
   tightening a range, or adding an enum value (for clients with
@@ -458,8 +537,8 @@ with two spaces for logs.
 ## Development
 
 ```sh
-blood test --release   # 88 tests: codec, schemas, dispatch, auth, CSRF, limits, versioning, idempotency, codegen
-cd examples && blood run    # demo dispatch plus both generated stubs
+blood test --release   # 97 tests: codec, schemas, dispatch, auth, CSRF, limits, versioning, idempotency, codegen
+cd examples && blood run    # demo dispatch plus the generated stubs
 blood lint
 ```
 

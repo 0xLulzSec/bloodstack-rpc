@@ -126,13 +126,24 @@ pub fn err_rate_limited(retry_after_ms: u64) -> RpcError {
     e
 }
 
+/// The wire form of an error. Internal errors are masked here, at
+/// the last step before the wire, not only in the dispatcher: a
+/// host that builds `envelope_err(err_internal(...))` by hand and
+/// encodes it must not leak the internal message either. Public
+/// message/details have control characters stripped (see
+/// `clean_error_text`); counts and lengths are the dispatcher's
+/// caps, not re-imposed here, so a configured `max_details` above
+/// the handler-error cap still reaches the client.
 pub fn RpcError.to_value(e: RpcError) -> Value {
+    if !e.is_public {
+        return masked_internal_error().to_value()
+    }
     let out = v_obj()
     out.set("code", v_text(e.code))
-    out.set("message", v_text(e.message))
+    out.set("message", v_text(clean_error_text(e.message)))
     let list = Vec.new<Value>()
     for d in e.details {
-        list.push(v_text(d))
+        list.push(v_text(clean_error_text(d)))
     }
     out.set("details", v_list(list))
     if e.retry_after_ms > 0 {
@@ -149,7 +160,8 @@ fn is_reserved_code(code: str) -> bool {
         "invalid_input", "invalid_output", "unauthorized", "forbidden",
         "rate_limited", "internal", "csrf_failed", "method_not_allowed",
         "unsupported_media_type", "version_unsupported",
-        "idempotency_conflict", "transport_error", "timeout", "aborted"]
+        "idempotency_conflict", "idempotency_in_progress",
+        "transport_error", "timeout", "aborted"]
     for r in reserved {
         if r == code {
             return true
@@ -188,6 +200,30 @@ fn truncate_chars(s: str, max_chars: u64) -> str {
     s.clone()
 }
 
+/// Strip characters that must never ride an error message into a
+/// client log or terminal: C0/C1 controls (including ESC, CR, LF --
+/// a forged log line), DEL, the Unicode line/paragraph separators,
+/// and bidi overrides/isolates (U+202A..U+202E, U+2066..U+2069),
+/// which can visually reorder a message. Each becomes a space;
+/// the text is otherwise unchanged.
+fn clean_error_text(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in text.chars() {
+        let cp: u32 = c
+        let code = cp.to_u64()
+        let bad = code < 32 || (code >= 127 && code <= 159)
+            || code == 8232 || code == 8233
+            || (code >= 8234 && code <= 8238)
+            || (code >= 8294 && code <= 8297)
+        if bad {
+            out.push_str(" ")
+        } else {
+            push_utf8(mut out, code)
+        }
+    }
+    out.to_str() ?? ""
+}
+
 /// Cap a public error's message/details so a handler cannot amplify
 /// a response or smuggle control characters into client logs.
 fn capped_public_error(e: RpcError, code: str) -> RpcError {
@@ -196,11 +232,11 @@ fn capped_public_error(e: RpcError, code: str) -> RpcError {
         if details.len() >= 50 {
             break
         }
-        details.push(truncate_chars(d, 512))
+        details.push(truncate_chars(clean_error_text(d), 512))
     }
     RpcError {
         code: code.clone(),
-        message: truncate_chars(e.message, 512),
+        message: truncate_chars(clean_error_text(e.message), 512),
         details: details,
         retry_after_ms: 0,
         is_public: true,
@@ -255,6 +291,7 @@ pub struct Ctx {
     meta: Map<str, str>
     now_ms: Option<u64>
     remote_addr: Option<str>
+    caller_scope: Option<str>
 }
 
 pub fn Ctx.anonymous() -> Ctx {
@@ -264,6 +301,7 @@ pub fn Ctx.anonymous() -> Ctx {
         meta: Map.new<str, str>(),
         now_ms: .None,
         remote_addr: .None,
+        caller_scope: .None,
     }
 }
 
@@ -274,6 +312,7 @@ pub fn Ctx.user(principal: str, roles: Vec<str>) -> Ctx {
         meta: Map.new<str, str>(),
         now_ms: .None,
         remote_addr: .None,
+        caller_scope: .None,
     }
 }
 
@@ -312,6 +351,25 @@ pub fn Ctx.with_remote_addr(c: Ctx, addr: str) -> Ctx {
     copy
 }
 
+/// Record a host-verified, stable per-caller scope: a session id,
+/// device id, or API-key id (hashed by the host if it is itself a
+/// secret) that tells callers apart when they share one remote
+/// address (NAT, a corporate egress, a carrier-grade NAT). Rate
+/// buckets and idempotency records for an anonymous caller are
+/// keyed by this scope in preference to the address, so one NAT
+/// neighbour cannot exhaust another's quota, replay another's
+/// stored envelope, or conflict-DoS another's idempotency key.
+/// A signed-in principal still takes precedence. The scope is an
+/// identity the host verified -- never a value copied from request
+/// params or an unauthenticated header, or a caller could mint a
+/// fresh scope (and fresh quota) per request. An empty or
+/// whitespace-only scope is no scope.
+pub fn Ctx.with_caller_scope(c: Ctx, scope: str) -> Ctx {
+    let copy = c.clone()
+    copy.caller_scope = .Some(scope.clone())
+    copy
+}
+
 // ---------- limits ----------
 
 /// Resource bounds enforced by the dispatcher. Every field has a safe
@@ -337,6 +395,20 @@ pub struct Limits {
     pub rate_max_cost: u64
     /// Rate-limit window length in milliseconds.
     pub rate_window_ms: u64
+    /// Sliding-window rate limiting instead of the default fixed
+    /// window. Fixed windows admit up to twice `rate_max_cost`
+    /// across a window boundary (a full window's cost at the end
+    /// of one window and again at the start of the next). The
+    /// sliding form weights the previous window's count by the
+    /// fraction of it still inside the trailing window (the
+    /// standard sliding-window counter), so the boundary burst is
+    /// denied; it is an approximation -- a caller can still admit
+    /// slightly more than `rate_max_cost` in some trailing
+    /// windows when the previous window's calls were unevenly
+    /// spread -- but memory stays O(1) per bucket. With a shared
+    /// store the flag is passed to the store, which must apply
+    /// the same semantics atomically.
+    pub rate_sliding_window: bool
     /// How long an idempotency record is kept, in milliseconds
     /// (measured with `ctx.now_ms`; without a clock records are kept
     /// until capacity eviction). A replay inside the window returns
@@ -347,13 +419,18 @@ pub struct Limits {
     /// count as well as time.
     pub max_idempotency_records: u64
     /// Largest total size of one batch answer, in encoded bytes.
-    /// Once the answers produced so far exceed this, the remaining
-    /// batch items are not executed and each answers
-    /// `payload_too_large`, so a small batch request cannot amplify
-    /// into an unbounded response (each item alone is already
-    /// bounded by `max_value_nodes`). The item that crosses the
-    /// limit is still delivered, so the total may overshoot by at
-    /// most one item's answer.
+    /// This is a hard cap on executed answers: an item whose
+    /// answer would push the batch past it has that answer
+    /// replaced by `payload_too_large` (the handler already ran --
+    /// its size is only known afterwards -- so batch mutations
+    /// should carry idempotency keys, whose stored envelope a
+    /// retry then replays), and the remaining items are not
+    /// executed and each answers `payload_too_large`. A small
+    /// batch request therefore cannot amplify into an unbounded
+    /// response. The only bytes past the cap are the fixed-size
+    /// `payload_too_large` envelopes owed to the remaining items
+    /// (one per item, ids echoed), which no per-item contract can
+    /// avoid; `max_batch_items` bounds that tail.
     pub max_batch_response_bytes: u64
     /// Largest total size of the idempotency store, in encoded
     /// bytes (record keys included). Oldest records are evicted
@@ -373,6 +450,7 @@ pub fn Limits.default() -> Limits {
         max_value_nodes: 100000,
         rate_max_cost: 600,
         rate_window_ms: 60000,
+        rate_sliding_window: false,
         idempotency_ttl_ms: 86400000,
         max_idempotency_records: 10000,
         max_batch_response_bytes: 4194304,
@@ -660,6 +738,86 @@ fn encode_answer(answer: Value) -> str {
 struct RateBucket {
     window_id: u64
     count: u64
+    /// Cost charged in the previous window; only read when
+    /// `Limits.rate_sliding_window` is on.
+    prev_count: u64
+}
+
+/// A completed idempotency record as a shared store returns it:
+/// the params fingerprint it was stored under, the stored answer
+/// envelope as JSON text (without request id), and when it was
+/// stored (`has_clock` false when the first execution had no
+/// clock, so its age is unknown).
+pub struct SharedIdemRecord {
+    pub fingerprint: str
+    pub answer_json: str
+    pub stored_ms: u64
+    pub has_clock: bool
+}
+
+/// The outcome of an atomic idempotency claim in a shared store.
+pub enum IdemClaim {
+    /// No live record or claim: this caller reserved the key and
+    /// must execute, then `idem_complete` or `idem_release`.
+    Claimed
+    /// A completed record with the same fingerprint: replay this
+    /// answer envelope JSON without executing.
+    Replay(str)
+    /// The key was used with different params.
+    Conflict
+    /// Another instance holds a live claim for the key.
+    InProgress
+}
+
+/// A shared, multi-instance store for rate-limit buckets and
+/// idempotency records. Without one, both live in the registry:
+/// correct for a single process, but N instances behind a load
+/// balancer each grant the full rate limit and an idempotency
+/// replay routed to another instance re-executes the mutation.
+///
+/// The host supplies plain functions (Blood function values cannot
+/// capture, so each call reaches the backend -- Redis, a database
+/// -- from constants or the environment; the backend, not this
+/// package, owns the connection). Every operation must be atomic
+/// in the backend (a Lua script, a transaction, a conditional
+/// write): the dispatcher cannot make a check-then-act sequence
+/// atomic across processes, which is exactly the race this
+/// interface exists to close. On backend failure every operation
+/// must fail closed -- `consume_rate` denies, `idem_claim`
+/// answers `InProgress` -- never admit or execute on a guess.
+///
+/// - `consume_rate(total_key, proc_key, cost, max_cost,
+///   window_ms, now_ms, sliding)` charges both buckets or
+///   neither and answers `.Some(retry_after_ms)` when either is
+///   full. It must apply the same window semantics as the local
+///   limiter (fixed, or the weighted sliding counter when
+///   `sliding`), bound its table, and never evict a live bucket
+///   to admit a new one.
+/// - `idem_peek(key)` answers the completed record for `key`, if
+///   any (not a live claim). Expiry is judged by the dispatcher
+///   from `stored_ms`/`has_clock`, as locally.
+/// - `idem_claim(key, fingerprint, now_ms, ttl_ms)` atomically
+///   reserves `key`: `Replay` for a completed unexpired record
+///   with the same fingerprint, `Conflict` for different params,
+///   `InProgress` while another claim is live, else `Claimed`.
+///   A claim must expire on its own (a short lease) so a crashed
+///   instance cannot wedge the key for the whole TTL.
+/// - `idem_complete(key, fingerprint, answer_json, now_ms,
+///   ttl_ms, max_records, max_store_bytes)` atomically turns the
+///   claim into the stored record, evicting oldest records until
+///   both bounds fit; answers false (releasing the claim) when
+///   the answer alone exceeds `max_store_bytes` or the backend
+///   failed -- the answer is still delivered, its replay simply
+///   re-executes, as with an oversized local record.
+/// - `idem_release(key, fingerprint)` drops a claim that will
+///   not complete (the handler errored internally); a no-op for
+///   a completed record or another caller's claim.
+pub struct SharedStore {
+    pub consume_rate: fn(str, str, u64, u64, u64, u64, bool) -> Option<u64>
+    pub idem_peek: fn(str) -> Option<SharedIdemRecord>
+    pub idem_claim: fn(str, str, Option<u64>, u64) -> IdemClaim
+    pub idem_complete: fn(str, str, str, Option<u64>, u64, u64, u64) -> bool
+    pub idem_release: fn(str, str) -> ()
 }
 
 struct IdemRecord {
@@ -706,6 +864,11 @@ pub struct Registry {
     /// encodes every schema, so recomputing it per request (or per
     /// batch item) would be a CPU amplifier.
     cached_schema_hash: Option<str>
+    /// Multi-instance store; when set, rate buckets and
+    /// idempotency records live there, not in this registry.
+    shared_store: Option<SharedStore>
+    /// Minimal error details: see `set_minimal_error_details`.
+    minimal_error_details: bool
 }
 
 pub fn Registry.new() -> Registry {
@@ -722,7 +885,46 @@ pub fn Registry.new() -> Registry {
         idem_bytes: 0,
         idem_seq: 0,
         cached_schema_hash: .None,
+        shared_store: .None,
+        minimal_error_details: false,
     }
+}
+
+/// Install a shared multi-instance store (see `SharedStore`).
+/// Rate-limit and idempotency state move to the store from the
+/// next call; state already accumulated locally is not migrated,
+/// so install it before serving traffic.
+pub fn Registry.set_shared_store(mut r: Registry, store: SharedStore) {
+    r.shared_store = .Some(store.clone())
+}
+
+/// Remove the shared store; buckets and records start empty in
+/// this registry again.
+pub fn Registry.clear_shared_store(mut r: Registry) {
+    r.shared_store = .None
+}
+
+/// Minimal error details for sensitive APIs. By default an
+/// `invalid_input` answer lists each problem with its path, the
+/// expected shape, and the schema bounds, and an unknown procedure
+/// answers `not_found` while a guarded one answers
+/// `unauthorized`/`forbidden` -- together an oracle that maps
+/// procedure names, auth tiers, field names, and bounds to any
+/// caller who can reach the endpoint (`describe` is admin-only,
+/// but probing is not). With minimal details on:
+/// `invalid_input` carries one generic detail with no field,
+/// bound, or custom-check name, and an unknown procedure answers
+/// exactly like a guarded one (`unauthorized` for an anonymous
+/// caller, `forbidden` for a signed-in one), so existence and
+/// auth tier cannot be told apart. Auth hooks still receive the
+/// probed name and can leak existence by denying selectively;
+/// keep hook denials uniform when this is on. Rate-limit cost
+/// and response timing are not equalized, so a determined prober
+/// with quota to burn can still infer something from those.
+/// Public handler errors are unchanged -- the host chose to
+/// publish those.
+pub fn Registry.set_minimal_error_details(mut r: Registry, minimal: bool) {
+    r.minimal_error_details = minimal
 }
 
 /// Install custom limits. Invalid combinations (a zero bound, or rate
@@ -948,10 +1150,10 @@ pub fn Registry.describe(r: Registry, ctx: Ctx) -> Result<Value, RpcError> {
 /// procedures are hashed in name order and role lists are sorted
 /// and deduplicated, so two registries with the same surface hash
 /// alike. Description and rate cost are not part of the surface.
-/// A `s_custom` schema contributes only its name — the check
-/// function itself cannot be hashed — so swapping a custom check
-/// under the same name does not change the hash; rename the check
-/// (or bump the procedure version) when its meaning changes.
+/// A `s_custom` schema contributes its name and mandatory
+/// revision — the check function itself cannot be hashed — so
+/// bump the revision when its meaning changes, or the hash (and
+/// every stub stamped with it) will not notice the swap.
 ///
 /// Computing the hash encodes every schema, so it costs
 /// O(surface). The dispatch path caches it in the registry
@@ -1093,14 +1295,31 @@ fn text_list_value(items: Vec<str>) -> Value {
 /// The bucket/store identity of a caller, normalized so trivial
 /// variants cannot mint fresh buckets or idempotency scopes: the
 /// principal is trimmed (`"ana"`, `"ana "`, and `" ana"` are one
-/// caller) and the remote address is trimmed and lowercased (IPv6
-/// hex case). Principal case is left alone — whether `Ana` and
-/// `ana` are one person is the identity provider's call. An empty
-/// remote address is no address.
+/// caller), the caller scope is trimmed, and the remote address
+/// is trimmed and lowercased (IPv6 hex case). Principal and scope
+/// case is left alone — whether `Ana` and `ana` are one person is
+/// the identity provider's call. An empty address or scope is
+/// none. Precedence is principal, then caller scope, then remote
+/// address: callers sharing one address (NAT) but carrying
+/// distinct host-verified scopes get distinct buckets and
+/// idempotency scopes instead of sharing both. The scope itself
+/// is always fingerprinted into the identity, so a session-like
+/// scope never sits in bucket or store keys (or a shared
+/// store's logs) in the clear, and an unbounded scope cannot
+/// grow keys without bound.
 fn caller_identity(ctx: Ctx) -> str {
     if ctx.is_authenticated() {
         let name = (ctx.principal ?? "").trim()
         return "u:${name.len()}:${name}"
+    }
+    match ctx.caller_scope {
+        .Some(scope) => {
+            let shown = scope.trim()
+            if shown.len() > 0 {
+                return "s:fp:${fingerprint(shown)}"
+            }
+        }
+        .None => {}
     }
     match ctx.remote_addr {
         .Some(addr) => {
@@ -1116,13 +1335,21 @@ fn caller_identity(ctx: Ctx) -> str {
 }
 
 /// Whether the caller can be told apart from other callers, for
-/// idempotency scoping: a signed-in principal, or a remote address.
-/// Anonymous callers without an address all share one identity, so
-/// storing a replay for them would hand one caller's envelope to
-/// another.
+/// idempotency scoping: a signed-in principal, a caller scope, or
+/// a remote address. Anonymous callers with none of those all
+/// share one identity, so storing a replay for them would hand
+/// one caller's envelope to another.
 fn caller_is_identified(ctx: Ctx) -> bool {
     if ctx.is_authenticated() {
         return true
+    }
+    match ctx.caller_scope {
+        .Some(scope) => {
+            if scope.trim().len() > 0 {
+                return true
+            }
+        }
+        .None => {}
     }
     match ctx.remote_addr {
         .Some(addr) => addr.trim().len() > 0,
@@ -1150,11 +1377,18 @@ fn Registry.sweep_buckets(mut r: Registry, window_id: u64) {
     if r.buckets.len() <= 4096 {
         return
     }
+    // Sliding windows still read the previous window's count, so
+    // its buckets survive this window's sweep.
+    let oldest_kept = if r.limits.rate_sliding_window && window_id > 0 {
+        window_id - 1
+    } else {
+        window_id
+    }
     let kept = Map.new<str, RateBucket>()
     for key in r.buckets.keys_view() {
         let bucket = r.buckets.get_cloned(key)
         if bucket is .Some(b) {
-            if b.window_id >= window_id {
+            if b.window_id >= oldest_kept {
                 kept.insert(key.clone(), b.clone())
             }
         }
@@ -1162,10 +1396,93 @@ fn Registry.sweep_buckets(mut r: Registry, window_id: u64) {
     r.buckets = kept
 }
 
+/// The weighted count a bucket contributes now, scaled by the
+/// window length to stay in integers: in fixed mode just the
+/// current count (future-window buckets, from a clock that moved
+/// backwards, count in full and fail closed); in sliding mode
+/// the previous window's count weighted by the fraction of the
+/// trailing window it still occupies, plus the current count.
+fn bucket_weighted(bucket: RateBucket, window_id: u64, now_ms: u64, limits: Limits) -> u64 {
+    let window = limits.rate_window_ms
+    if bucket.window_id > window_id {
+        return bucket.count * window
+    }
+    if bucket.window_id == window_id {
+        if limits.rate_sliding_window {
+            let elapsed = now_ms - window_id * window
+            return bucket.prev_count * (window - elapsed) + bucket.count * window
+        }
+        return bucket.count * window
+    }
+    if limits.rate_sliding_window && window_id > 0 && bucket.window_id == window_id - 1 {
+        // Not yet rolled over: the stored count is the previous
+        // window's, weighted the same way.
+        let elapsed = now_ms - window_id * window
+        return bucket.count * (window - elapsed)
+    }
+    0
+}
+
+/// Milliseconds until a denied bucket would admit `cost`, for
+/// `retry_after_ms`. Fixed mode: the window end. Sliding mode:
+/// when the previous window's weight has decayed enough, or --
+/// when the current count alone leaves no room -- into the next
+/// window until this window's count decays enough. Always at
+/// least 1; an approximation of the weighted model, exact for
+/// the stored counts.
+fn bucket_retry_ms(
+    bucket: RateBucket,
+    window_id: u64,
+    now_ms: u64,
+    cost: u64,
+    limits: Limits,
+) -> u64 {
+    let window = limits.rate_window_ms
+    if !limits.rate_sliding_window || bucket.window_id > window_id {
+        let window_end = (bucket.window_id + 1) * window
+        return if window_end > now_ms { window_end - now_ms } else { 1 }
+    }
+    let elapsed = now_ms - window_id * window
+    let current = if bucket.window_id == window_id { bucket.count } else { 0 }
+    let previous = if bucket.window_id == window_id {
+        bucket.prev_count
+    } else if window_id > 0 && bucket.window_id == window_id - 1 {
+        bucket.count
+    } else {
+        0
+    }
+    if current + cost <= limits.rate_max_cost {
+        // Wait for the previous weight to decay to the headroom.
+        let headroom = limits.rate_max_cost - current - cost
+        if previous == 0 || headroom >= previous {
+            return 1
+        }
+        // Need previous * (window - elapsed') <= headroom * window.
+        let keep = headroom * window / previous
+        let at_elapsed = window - keep
+        return if at_elapsed > elapsed { at_elapsed - elapsed } else { 1 }
+    }
+    // No room even with the previous window gone: wait out this
+    // window, then for this window's count (as the next previous)
+    // to decay to the headroom.
+    let to_next = window - elapsed
+    let headroom = if limits.rate_max_cost > cost {
+        limits.rate_max_cost - cost
+    } else {
+        0
+    }
+    if current == 0 || headroom >= current {
+        return to_next
+    }
+    let keep = headroom * window / current
+    to_next + (window - keep)
+}
+
 /// Charge `cost` against the caller's overall and per-procedure
 /// buckets for the current window. Returns the denial envelope, or
 /// `.None` when the call may proceed. Both buckets are charged only
-/// when both admit the call.
+/// when both admit the call. With a shared store the charge is
+/// delegated atomically; the local table is not touched.
 fn Registry.consume_rate(
     mut r: Registry,
     ctx: Ctx,
@@ -1179,12 +1496,28 @@ fn Registry.consume_rate(
     let total_key = "t|${identity}"
     let shown_name = if name.len() > 128 { name[0..128].clone() } else { name.clone() }
     let proc_key = "p|${identity}|${shown_name}"
+    if r.shared_store is .Some(store) {
+        let consume = store.consume_rate
+        match consume(
+            total_key, proc_key, cost, limits.rate_max_cost,
+            limits.rate_window_ms, now_ms, limits.rate_sliding_window,
+        ) {
+            .Some(retry) => {
+                return .Some(envelope_err(err_rate_limited(
+                    if retry == 0 { 1 } else { retry },
+                )))
+            }
+            .None => return .None,
+        }
+    }
     for key in [total_key.clone(), proc_key.clone()] {
         let bucket = r.buckets.get_cloned(key)
         if bucket is .Some(b) {
-            if b.window_id >= window_id && b.count + cost > limits.rate_max_cost {
-                let window_end = (b.window_id + 1) * limits.rate_window_ms
-                let retry = if window_end > now_ms { window_end - now_ms } else { 1 }
+            let weighted = bucket_weighted(b, window_id, now_ms, limits)
+            if weighted + cost * limits.rate_window_ms
+                > limits.rate_max_cost * limits.rate_window_ms
+            {
+                let retry = bucket_retry_ms(b, window_id, now_ms, cost, limits)
                 return .Some(envelope_err(err_rate_limited(retry)))
             }
         }
@@ -1206,12 +1539,22 @@ fn Registry.consume_rate(
         let next = match bucket {
             .Some(b) => {
                 if b.window_id >= window_id {
-                    RateBucket { window_id: b.window_id, count: b.count + cost }
+                    RateBucket {
+                        window_id: b.window_id,
+                        count: b.count + cost,
+                        prev_count: b.prev_count,
+                    }
+                } else if window_id > 0 && b.window_id == window_id - 1 {
+                    RateBucket {
+                        window_id: window_id,
+                        count: cost,
+                        prev_count: b.count,
+                    }
                 } else {
-                    RateBucket { window_id: window_id, count: cost }
+                    RateBucket { window_id: window_id, count: cost, prev_count: 0 }
                 }
             }
-            .None => RateBucket { window_id: window_id, count: cost },
+            .None => RateBucket { window_id: window_id, count: cost, prev_count: 0 },
         }
         r.buckets.insert(key.clone(), next.clone())
     }
@@ -1373,15 +1716,21 @@ pub fn Registry.call(mut r: Registry, name: str, input: Value, ctx: Ctx) -> Enve
 /// are already safe to retry. Only completed envelopes (success or
 /// a public handler error) are stored.
 ///
-/// The caller must be identifiable — a signed-in principal or a
+/// The caller must be identifiable — a signed-in principal, a
+/// host-verified caller scope (`Ctx.with_caller_scope`), or a
 /// remote address (`Ctx.with_remote_addr`). Anonymous callers
-/// without an address cannot be told apart, so a key from one is
+/// with none of those cannot be told apart, so a key from one is
 /// rejected rather than letting one anonymous caller's stored
 /// envelope replay to another. Callers sharing one address (NAT)
-/// still share a scope: prefer signed-in principals for mutations
-/// whose result is caller-specific. The store is bounded in count
+/// and no scope still share a scope: give anonymous callers a
+/// scope, or prefer signed-in principals, for mutations whose
+/// result is caller-specific. The store is bounded in count
 /// and in total bytes (`Limits.max_idempotency_store_bytes`);
-/// an answer larger than the byte budget is not stored.
+/// an answer larger than the byte budget is not stored. With a
+/// shared store (`set_shared_store`) the record and its claim
+/// live there, so a replay routed to another instance returns
+/// the stored envelope instead of re-executing, and a concurrent
+/// duplicate answers `idempotency_in_progress`.
 pub fn Registry.call_idempotent(
     mut r: Registry,
     name: str,
@@ -1451,7 +1800,20 @@ fn Registry.call_inner(
         }
     }
     if found is .None {
-        // The probed name is never echoed back.
+        // The probed name is never echoed back. Under minimal
+        // error details an unknown name answers exactly like a
+        // guarded procedure, so probing cannot map which names
+        // exist or what auth they need.
+        if r.minimal_error_details {
+            if ctx.is_authenticated() {
+                return outcome(envelope_err(err_forbidden(
+                    "caller lacks the required role",
+                )))
+            }
+            return outcome(envelope_err(err_unauthorized(
+                "procedure needs a signed-in caller",
+            )))
+        }
         return outcome(envelope_err(err_not_found("no such procedure")))
     }
     let proc = found ?? procedure(name, s_any(), s_any(), unreachable_handler)
@@ -1485,7 +1847,7 @@ fn Registry.call_inner(
             // envelope to another (and let strangers conflict-DoS
             // the key). Fail closed instead.
             return outcome(envelope_err(err_bad_request(
-                "idempotency_key requires an identified caller (signed-in principal or remote address)",
+                "idempotency_key requires an identified caller (signed-in principal, caller scope, or remote address)",
             )))
         }
         if value_has_non_finite(input) {
@@ -1495,7 +1857,34 @@ fn Registry.call_inner(
         }
         idem_store_key = "i|${caller_identity(ctx)}|${proc.name}|${key}"
         idem_fingerprint = fingerprint(canonical_encode(input))
-        let existing = r.idem.get_cloned(idem_store_key)
+        if r.shared_store is .Some(store) {
+            // Peek only: the atomic claim happens after input
+            // validation, just before the handler, so an invalid
+            // call never reserves the key. A peek hit replays or
+            // conflicts without executing, as locally.
+            let peek = store.idem_peek
+            if peek(idem_store_key) is .Some(record) {
+                let expired = ctx.now_ms is .Some(now_ms)
+                    && (!record.has_clock
+                        || (now_ms >= record.stored_ms
+                            && now_ms - record.stored_ms
+                                > r.limits.idempotency_ttl_ms))
+                if !expired {
+                    if record.fingerprint != idem_fingerprint {
+                        return outcome(envelope_err(rpc_error(
+                            "idempotency_conflict",
+                            "this idempotency key was already used with different params",
+                        )))
+                    }
+                    return outcome(envelope_from_json(record.answer_json))
+                }
+            }
+        }
+        let existing: Option<IdemRecord> = if r.shared_store is .Some(_) {
+            .None
+        } else {
+            r.idem.get_cloned(idem_store_key)
+        }
         if existing is .Some(record) {
             // A record stored without a clock has unknown age: once
             // a clock is available it is treated as expired rather
@@ -1521,17 +1910,57 @@ fn Registry.call_inner(
         return outcome(envelope_err(rpc_error_details(
             "invalid_input",
             "input failed validation",
-            ["$: non-finite floats are not valid here"],
+            if r.minimal_error_details {
+                ["$: input failed validation"]
+            } else {
+                ["$: non-finite floats are not valid here"]
+            },
         )))
     }
     match validate_capped(proc.input, input, r.limits.max_details) {
         .Ok(_) => {}
         .Err(problems) => {
+            // Minimal details: no field path, expected shape,
+            // bound, or custom-check name reaches the caller.
+            let shown = Vec.new<str>()
+            if r.minimal_error_details {
+                shown.push("$: input failed validation")
+            } else {
+                shown = problems
+            }
             return outcome(envelope_err(rpc_error_details(
                 "invalid_input",
                 "input failed validation",
-                problems,
+                shown,
             )))
+        }
+    }
+    // Shared store: claim the key atomically now that the input
+    // is valid. Another instance may have completed, conflicted,
+    // or claimed it since the peek.
+    let shared_claimed = false
+    if idem_key is .Some(_) && r.shared_store is .Some(store) {
+        let claim = store.idem_claim
+        match claim(
+            idem_store_key, idem_fingerprint, ctx.now_ms,
+            r.limits.idempotency_ttl_ms,
+        ) {
+            .Claimed => { shared_claimed = true }
+            .Replay(answer_json) => {
+                return outcome(envelope_from_json(answer_json))
+            }
+            .Conflict => {
+                return outcome(envelope_err(rpc_error(
+                    "idempotency_conflict",
+                    "this idempotency key was already used with different params",
+                )))
+            }
+            .InProgress => {
+                return outcome(envelope_err(rpc_error(
+                    "idempotency_in_progress",
+                    "this idempotency key is already being executed; retry later",
+                )))
+            }
         }
     }
     let handler = proc.handler
@@ -1559,10 +1988,39 @@ fn Registry.call_inner(
             }
         }
     }
-    if idem_key is .Some(_) && result.completed {
+    if idem_key is .Some(_) && r.shared_store is .Some(store) {
+        if shared_claimed {
+            if result.completed {
+                let complete = store.idem_complete
+                let _stored = complete(
+                    idem_store_key, idem_fingerprint,
+                    encode(result.env.to_value()), ctx.now_ms,
+                    r.limits.idempotency_ttl_ms,
+                    r.limits.max_idempotency_records,
+                    r.limits.max_idempotency_store_bytes,
+                )
+            } else {
+                // Nothing completed worth replaying: free the
+                // claim so a retry can execute.
+                let release = store.idem_release
+                release(idem_store_key, idem_fingerprint)
+            }
+        }
+    } else if idem_key is .Some(_) && result.completed {
         r.store_idem(idem_store_key, idem_fingerprint, result.env, ctx)
     }
     result
+}
+
+/// Rebuild an envelope from a shared store's answer JSON. A
+/// corrupt or undecodable stored answer fails closed as a masked
+/// `internal` rather than re-executing a mutation whose first
+/// outcome is unknown.
+fn envelope_from_json(answer_json: str) -> Envelope {
+    match decode(answer_json) {
+        .Ok(value) => envelope_from_value(value),
+        .Err(_) => envelope_err(masked_internal_error()),
+    }
 }
 
 /// Canonical encoding for idempotency fingerprints: object keys
@@ -1696,6 +2154,11 @@ fn envelope_from_value(value: Value) -> Envelope {
     } else {
         let error = value.get("error") ?? v_obj()
         let code = (error.get("code") ?? v_text("internal")).as_text() ?? "internal"
+        if code == "internal" {
+            // A stored internal error is masked like any other;
+            // its stored message never replays to a client.
+            return envelope_err(masked_internal_error())
+        }
         let message = (error.get("message") ?? v_text("internal error")).as_text()
             ?? "internal error"
         let details = Vec.new<str>()
@@ -1749,9 +2212,9 @@ pub fn Registry.call_json(mut r: Registry, name: str, input_json: str, ctx: Ctx)
 /// atomic, and each item reports its own outcome. An empty batch is
 /// an error, and a batch larger than `max_batch_items` is rejected
 /// whole without executing any item. The total batch answer is
-/// bounded by `max_batch_response_bytes`: once the answers so far
-/// exceed it, remaining items are not executed and answer
-/// `payload_too_large`. Requests rejected before dispatch
+/// hard-capped by `max_batch_response_bytes`: an answer that would
+/// cross it is replaced by `payload_too_large` and remaining items
+/// are not executed. Requests rejected before dispatch
 /// (undecodable body, malformed shape, bad version, schema-hash
 /// mismatch, empty/oversized batch) are charged one rate-limit unit
 /// like any other call, so malformed probing is not free; auth
@@ -1795,34 +2258,54 @@ fn Registry.handle_value(mut r: Registry, request: Value, ctx: Ctx) -> Value {
                 )), .None)
             }
             let answers = Vec.new<Value>()
-            let total_bytes: u64 = 0
+            // Encoded size so far, brackets and commas included,
+            // so the cap is on the bytes actually sent.
+            let total_bytes: u64 = 2
             let stopped = false
             for item in items {
-                if stopped {
-                    // Not executed: the batch answer budget is spent.
-                    // Echo a valid id so the client can correlate.
-                    let item_id = item.get("id")
-                    let echo: Option<Value> = match item_id {
-                        .Some(id_value) => {
-                            if valid_request_id(id_value, r.limits.max_id_bytes) {
-                                item_id
-                            } else {
-                                .None
-                            }
+                let item_id = item.get("id")
+                let echo: Option<Value> = match item_id {
+                    .Some(id_value) => {
+                        if valid_request_id(id_value, r.limits.max_id_bytes) {
+                            item_id
+                        } else {
+                            .None
                         }
-                        .None => .None,
                     }
+                    .None => .None,
+                }
+                if stopped {
+                    // Not executed: the batch answer budget is
+                    // spent. Echo a valid id so the client can
+                    // correlate.
                     let env = envelope_err(rpc_error(
                         "payload_too_large",
                         "batch response size limit reached; split the batch",
                     ))
-                    answers.push(with_optional_id(env, echo).to_value())
+                    let shown = with_optional_id(env, echo).to_value()
+                    total_bytes = total_bytes + encode(shown).len() + 1
+                    answers.push(shown)
                 } else {
                     let answer = r.handle_one(item, ctx)
-                    total_bytes = total_bytes + encode(answer).len()
-                    answers.push(answer)
-                    if total_bytes > r.limits.max_batch_response_bytes {
+                    let answer_bytes = encode(answer).len() + 1
+                    if total_bytes + answer_bytes
+                        > r.limits.max_batch_response_bytes
+                    {
+                        // Hard cap: the crossing answer is replaced,
+                        // not delivered past the budget. The handler
+                        // already ran; an idempotency key's stored
+                        // envelope is what a retry replays.
                         stopped = true
+                        let env = envelope_err(rpc_error(
+                            "payload_too_large",
+                            "batch response size limit reached; split the batch",
+                        ))
+                        let shown = with_optional_id(env, echo).to_value()
+                        total_bytes = total_bytes + encode(shown).len() + 1
+                        answers.push(shown)
+                    } else {
+                        total_bytes = total_bytes + answer_bytes
+                        answers.push(answer)
                     }
                 }
             }

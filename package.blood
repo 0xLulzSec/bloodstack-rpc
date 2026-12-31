@@ -1,6 +1,6 @@
 /// Typed server functions (RPC) in pure Blood: a procedure registry with
 /// schema validation, a JSON codec, an error envelope, an auth hook, and
-/// generated client stubs for Blood and JavaScript.
+/// generated client stubs for Blood, JavaScript, TypeScript, and Python.
 Package {
     name: "bloodstack_rpc"
     version: "0.2.0"

@@ -168,6 +168,7 @@ pub fn http_status_for_code(code: str) -> u64 {
         "invalid_input" => 422,
         "rate_limited" => 429,
         "idempotency_conflict" => 409,
+        "idempotency_in_progress" => 409,
         "version_unsupported" => 426,
         "timeout" => 504,
         "internal" => 500,

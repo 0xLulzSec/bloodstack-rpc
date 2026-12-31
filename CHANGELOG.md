@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- Differential-review hardening r3: `Limits.rate_sliding_window`
+  (weighted sliding-window counter) denies the fixed-window
+  boundary burst; `Ctx.with_caller_scope` separates anonymous
+  callers sharing one address (NAT) for rate buckets and
+  idempotency scopes; the batch response cap is hard (the
+  crossing answer is replaced by `payload_too_large`, not
+  delivered past the budget); `Registry.set_shared_store` plugs
+  an atomic multi-instance store for rate buckets and
+  idempotency claim/replay (`idempotency_in_progress`, HTTP 409,
+  for a concurrent duplicate); `gen_ts_client` emits TypeScript
+  declarations for the JS stub and `gen_python_client` a typed
+  Python 3.11+ client; internal errors are masked in
+  `RpcError.to_value` itself, public error text has control/bidi
+  characters stripped, and `Registry.set_minimal_error_details`
+  closes the schema/existence oracle in error answers.
+  Breaking: `s_custom(name, revision, check)` -- the revision is
+  mandatory and hashed, since the check function cannot be, so
+  bumping it is how a changed check moves the schema hash;
+  `Schema.Custom` gains the `revision` field; adding
+  `Limits.rate_sliding_window` breaks exhaustive `Limits { ... }`
+  literals (build from `Limits.default()`); a batch item whose
+  answer crosses `max_batch_response_bytes` now answers
+  `payload_too_large` instead of delivering the oversized
+  answer (its handler already ran -- use idempotency keys in
+  batches); schema hashes change where `s_custom` is used.
+
 - Differential-review hardening (breaking): pre-dispatch rejections
   (undecodable body, malformed shape, bad version, schema-hash
   mismatch, empty/oversized batch) are rate-limit charged instead

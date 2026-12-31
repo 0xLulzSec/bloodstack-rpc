@@ -1314,7 +1314,9 @@ test "invalid schemas are rejected at registration" {
         s_nullable(s_optional(s_int())),
         s_object([opt_field("note", s_nullable(s_text()))]),
         s_list(s_optional(s_int())),
-        s_custom("bad name!", even_check),
+        s_custom("bad name!", "1", even_check),
+        s_custom("even", "", even_check),
+        s_custom("even", "bad revision!", even_check),
     ]
     for i in 0..bad_inputs.len() {
         let r = Registry.new()
@@ -1326,7 +1328,7 @@ test "invalid schemas are rejected at registration" {
     }
     // A sound schema still registers, including a custom check.
     let r = Registry.new()
-    match r.add_public("even", s_custom("even", even_check), s_any(), echo_handler) {
+    match r.add_public("even", s_custom("even", "1", even_check), s_any(), echo_handler) {
         .Ok(_) => {},
         .Err(_) => assert false,
     }
@@ -1542,14 +1544,18 @@ test "batch response size is capped and remaining items do not run" {
         .Ok(_) => {},
         .Err(_) => assert false,
     }
-    // First answer (~930 bytes) crosses the 500-byte budget and is
-    // still delivered; the rest are not executed.
+    // First answer (~930 bytes) would cross the 500-byte budget:
+    // hard cap, so it is replaced by payload_too_large and the
+    // rest are not executed.
     let answer = must_decode(r.handle(
         "[{\"method\":\"big\",\"id\":1},{\"method\":\"big\",\"id\":2},{\"method\":\"transfer\",\"params\":{\"amount\":5},\"idempotency_key\":\"pay-1\",\"id\":3}]",
         Ctx.anonymous().with_remote_addr("203.0.113.7").with_now_ms(1000),
     ))
     assert answer.len() == 3
-    assert ((answer.at(0) ?? v_null()).get("ok") ?? v_bool(false)).as_bool() ?? false
+    let first = encode(answer.at(0) ?? v_null())
+    assert first.contains("\"code\":\"payload_too_large\"")
+    assert first.contains("\"id\":1")
+    assert !first.contains("yyyy")
     let second = encode(answer.at(1) ?? v_null())
     assert second.contains("\"code\":\"payload_too_large\"")
     assert second.contains("\"id\":2")
@@ -1689,15 +1695,17 @@ test "schema hash ignores registration and role order" {
         "{\"method\":\"alpha\",\"params\":1,\"schema_hash\":\"${before}\"}",
         anon(),
     ).contains("\"code\":\"version_unsupported\"")
-    // A custom check contributes its name: same name, same hash
-    // (documented); renaming the check changes it.
+    // A custom check contributes name + revision: the function
+    // itself cannot be hashed, so the same name and revision hash
+    // alike even for different functions -- but bumping the
+    // revision (the mandatory drift signal) changes the hash.
     let r3 = Registry.new()
-    let _f = r3.add_public("x", s_custom("even", even_check), s_any(), echo_handler)
+    let _f = r3.add_public("x", s_custom("even", "1", even_check), s_any(), echo_handler)
     let r4 = Registry.new()
-    let _g = r4.add_public("x", s_custom("even", odd_check), s_any(), echo_handler)
+    let _g = r4.add_public("x", s_custom("even", "1", odd_check), s_any(), echo_handler)
     assert r3.schema_hash() == r4.schema_hash()
     let r5 = Registry.new()
-    let _h = r5.add_public("x", s_custom("odd", odd_check), s_any(), echo_handler)
+    let _h = r5.add_public("x", s_custom("even", "2", odd_check), s_any(), echo_handler)
     assert r3.schema_hash() != r5.schema_hash()
 }
 
@@ -1921,4 +1929,382 @@ test "new limits are validated" {
     }
     assert r.limits().max_batch_response_bytes == 4194304
     assert r.limits().max_idempotency_store_bytes == 33554432
+}
+
+// ---------- differential r3: sliding window, NAT scope, custom
+// revision, batch hard cap, shared store, TS/Python, error leak --
+
+test "r3 sliding window denies the fixed-window boundary burst" {
+    let fixed = test_registry()
+    let lim = Limits.default()
+    lim.rate_max_cost = 2
+    lim.rate_window_ms = 1000
+    let _a = fixed.set_limits(lim)
+    assert fixed.call("echo", v_int(1), Ctx.anonymous().with_now_ms(999)).ok
+    assert fixed.call("echo", v_int(1), Ctx.anonymous().with_now_ms(999)).ok
+    // Fixed window (the default): a full second burst 1 ms later.
+    assert fixed.call("echo", v_int(1), Ctx.anonymous().with_now_ms(1000)).ok
+    assert fixed.call("echo", v_int(1), Ctx.anonymous().with_now_ms(1000)).ok
+
+    let sliding = test_registry()
+    let lim2 = Limits.default()
+    lim2.rate_max_cost = 2
+    lim2.rate_window_ms = 1000
+    lim2.rate_sliding_window = true
+    let _b = sliding.set_limits(lim2)
+    assert sliding.call("echo", v_int(1), Ctx.anonymous().with_now_ms(999)).ok
+    assert sliding.call("echo", v_int(1), Ctx.anonymous().with_now_ms(999)).ok
+    // Boundary burst denied: the previous window still weighs ~2.
+    let denied = sliding.call("echo", v_int(1), Ctx.anonymous().with_now_ms(1000))
+    assert code_of(denied) == "rate_limited"
+    let retry = (denied.error ?? err_handler("x")).retry_after_ms
+    assert retry > 400 && retry <= 501
+    // Half a window later the previous weight has decayed to 1,
+    // so exactly one more call fits.
+    assert sliding.call("echo", v_int(1), Ctx.anonymous().with_now_ms(1500)).ok
+    assert code_of(sliding.call("echo", v_int(1), Ctx.anonymous().with_now_ms(1500)))
+        == "rate_limited"
+    // Probing unknown names is sliding-limited too.
+    assert code_of(sliding.call("nope", v_int(1), Ctx.anonymous().with_now_ms(1500)))
+        == "rate_limited"
+}
+
+test "r3 caller scope separates NAT neighbours for idempotency and rate" {
+    let r = idem_registry()
+    let body = "{\"method\":\"transfer\",\"params\":{\"amount\":5},\"idempotency_key\":\"pay-1\"}"
+    let nat_a = Ctx.anonymous().with_remote_addr("203.0.113.7")
+        .with_caller_scope("session-a").with_now_ms(1000)
+    let nat_b = Ctx.anonymous().with_remote_addr("203.0.113.7")
+        .with_caller_scope("session-b").with_now_ms(2000)
+    assert r.handle(body, nat_a).contains("\"now\":1000")
+    // Same address, different scope: its own execution, not a
+    // replay of the neighbour's envelope and not a conflict.
+    assert r.handle(body, nat_b).contains("\"now\":2000")
+    // Same scope replays.
+    assert r.handle(body, nat_a.with_now_ms(3000)).contains("\"now\":1000")
+    // A scope alone (no address) identifies the caller.
+    let scoped = Ctx.anonymous().with_caller_scope("session-c").with_now_ms(4000)
+    assert r.handle(body, scoped).contains("\"now\":4000")
+    // An empty scope is no scope: still unidentified without an
+    // address, so the key is rejected rather than shared.
+    let empty = Ctx.anonymous().with_caller_scope("  ").with_now_ms(5000)
+    assert r.handle(body, empty).contains("identified caller")
+
+    // Rate buckets separate the same way.
+    let r2 = test_registry()
+    let lim = Limits.default()
+    lim.rate_max_cost = 1
+    lim.rate_window_ms = 60000
+    let _s = r2.set_limits(lim)
+    let a = Ctx.anonymous().with_remote_addr("203.0.113.7")
+        .with_caller_scope("session-a").with_now_ms(1000)
+    let b = Ctx.anonymous().with_remote_addr("203.0.113.7")
+        .with_caller_scope("session-b").with_now_ms(1000)
+    assert r2.call("echo", v_int(1), a).ok
+    assert code_of(r2.call("echo", v_int(1), a)) == "rate_limited"
+    assert r2.call("echo", v_int(1), b).ok
+}
+
+test "r3 custom check revision is hashed and required" {
+    let r1 = Registry.new()
+    let _a = r1.add_public("x", s_custom("even", "1", even_check), s_any(), echo_handler)
+    let r2 = Registry.new()
+    let _b = r2.add_public("x", s_custom("even", "2", odd_check), s_any(), echo_handler)
+    assert r1.schema_hash() != r2.schema_hash()
+    assert encode(schema_value(s_custom("even", "7", even_check)))
+        .contains("\"revision\":\"7\"")
+    // Empty or malformed revisions fail at registration: without
+    // one, a swapped check would be invisible to the hash.
+    let r3 = Registry.new()
+    match r3.add_public("x", s_custom("even", "", even_check), s_any(), echo_handler) {
+        .Ok(_) => assert false,
+        .Err(_) => {},
+    }
+    assert r3.count() == 0
+}
+
+test "r3 batch response cap is hard, crossing answer replaced" {
+    let r = Registry.new()
+    let _a = r.register(procedure("big", s_any(), s_any(), sized_output_handler).public())
+    let _b = r.register(procedure("echo", s_any(), s_any(), echo_handler).public().query())
+    let lim = Limits.default()
+    lim.max_batch_response_bytes = 500
+    let _s = r.set_limits(lim)
+    let answer = r.handle(
+        "[{\"method\":\"big\",\"id\":1},{\"method\":\"big\",\"id\":2},{\"method\":\"big\",\"id\":3}]",
+        anon(),
+    )
+    // No executed answer crosses the cap; only the fixed-size
+    // per-item error envelopes remain, and here they fit too.
+    assert answer.len() <= 500
+    assert !answer.contains("yyyy")
+    // A small answer before the crossing one is still delivered.
+    let mixed = must_decode(r.handle(
+        "[{\"method\":\"echo\",\"params\":1,\"id\":1},{\"method\":\"big\",\"id\":2}]",
+        anon(),
+    ))
+    assert ((mixed.at(0) ?? v_null()).get("ok") ?? v_bool(false)).as_bool() ?? false
+    assert encode(mixed.at(1) ?? v_null()).contains("payload_too_large")
+}
+
+fn shared_deny_rate(
+    _total: str, _proc: str, _cost: u64, _max: u64,
+    _window: u64, _now: u64, _sliding: bool,
+) -> Option<u64> { .Some(1234) }
+
+fn shared_allow_rate(
+    _total: str, _proc: str, _cost: u64, _max: u64,
+    _window: u64, _now: u64, _sliding: bool,
+) -> Option<u64> { .None }
+
+fn shared_peek_none(_key: str) -> Option<SharedIdemRecord> { .None }
+
+fn shared_peek_foreign(_key: str) -> Option<SharedIdemRecord> {
+    .Some(SharedIdemRecord {
+        fingerprint: "someone-elses-params",
+        answer_json: "{\"v\":1,\"ok\":true,\"result\":{\"now\":42}}",
+        stored_ms: 1000,
+        has_clock: true,
+    })
+}
+
+fn shared_claim_replay(
+    _key: str, _fp: str, _now: Option<u64>, _ttl: u64,
+) -> IdemClaim {
+    .Replay("{\"v\":1,\"ok\":true,\"result\":{\"now\":42}}")
+}
+
+fn shared_claim_conflict(
+    _key: str, _fp: str, _now: Option<u64>, _ttl: u64,
+) -> IdemClaim { .Conflict }
+
+fn shared_claim_busy(
+    _key: str, _fp: str, _now: Option<u64>, _ttl: u64,
+) -> IdemClaim { .InProgress }
+
+fn shared_claim_corrupt(
+    _key: str, _fp: str, _now: Option<u64>, _ttl: u64,
+) -> IdemClaim { .Replay("{not json") }
+
+fn shared_claim_ok(
+    _key: str, _fp: str, _now: Option<u64>, _ttl: u64,
+) -> IdemClaim { .Claimed }
+
+fn shared_complete_ok(
+    _key: str, _fp: str, _answer: str, _now: Option<u64>,
+    _ttl: u64, _records: u64, _bytes: u64,
+) -> bool { true }
+
+fn shared_release_noop(_key: str, _fp: str) -> () { () }
+
+fn fake_store(
+    consume: fn(str, str, u64, u64, u64, u64, bool) -> Option<u64>,
+    peek: fn(str) -> Option<SharedIdemRecord>,
+    claim: fn(str, str, Option<u64>, u64) -> IdemClaim,
+) -> SharedStore {
+    SharedStore {
+        consume_rate: consume,
+        idem_peek: peek,
+        idem_claim: claim,
+        idem_complete: shared_complete_ok,
+        idem_release: shared_release_noop,
+    }
+}
+
+test "r3 shared store delegates rate limit across instances" {
+    // Two registries (two instances) with the same store: the
+    // store's denial applies to both, local buckets stay empty.
+    let store = fake_store(shared_deny_rate, shared_peek_none, shared_claim_ok)
+    let ra = idem_registry()
+    ra.set_shared_store(store)
+    let rb = idem_registry()
+    rb.set_shared_store(store)
+    let body = "{\"method\":\"transfer\",\"params\":{\"amount\":5}}"
+    let denied_a = ra.handle(body, Ctx.user("ana", []).with_now_ms(1000))
+    assert denied_a.contains("\"code\":\"rate_limited\"")
+    assert denied_a.contains("\"retry_after_ms\":1234")
+    assert rb.handle(body, Ctx.user("ana", []).with_now_ms(1000))
+        .contains("\"code\":\"rate_limited\"")
+    // Clearing the store returns to local state.
+    ra.clear_shared_store()
+    assert ra.handle(body, Ctx.user("ana", []).with_now_ms(1000))
+        .contains("\"now\":1000")
+}
+
+test "r3 shared store claim replays conflicts and fails closed" {
+    let body = "{\"method\":\"transfer\",\"params\":{\"amount\":5},\"idempotency_key\":\"pay-1\"}"
+    // Claim replay: another instance already executed; the
+    // handler does not run here (now would be the request time).
+    let ra = idem_registry()
+    ra.set_shared_store(fake_store(
+        shared_allow_rate, shared_peek_none, shared_claim_replay,
+    ))
+    assert ra.handle(body, Ctx.user("ana", []).with_now_ms(9000))
+        .contains("\"now\":42")
+    // Peek hit with a foreign fingerprint conflicts before claim.
+    let rb = idem_registry()
+    rb.set_shared_store(fake_store(
+        shared_allow_rate, shared_peek_foreign, shared_claim_ok,
+    ))
+    assert rb.handle(body, Ctx.user("ana", []).with_now_ms(9000))
+        .contains("\"code\":\"idempotency_conflict\"")
+    // Claim conflict and in-progress are distinct answers; the
+    // latter maps to HTTP 409 and is a reserved code.
+    let rc = idem_registry()
+    rc.set_shared_store(fake_store(
+        shared_allow_rate, shared_peek_none, shared_claim_conflict,
+    ))
+    assert rc.handle(body, Ctx.user("ana", []).with_now_ms(9000))
+        .contains("\"code\":\"idempotency_conflict\"")
+    let rd = idem_registry()
+    rd.set_shared_store(fake_store(
+        shared_allow_rate, shared_peek_none, shared_claim_busy,
+    ))
+    let busy = rd.handle_http(
+        post_json(body), Ctx.user("ana", []), http_policy_bearer(), 9000,
+    )
+    assert busy.status == 409
+    assert busy.body.contains("\"code\":\"idempotency_in_progress\"")
+    assert !busy.body.contains("\"now\"")
+    // A corrupt stored answer fails closed as masked internal,
+    // never re-executes the mutation.
+    let re = idem_registry()
+    re.set_shared_store(fake_store(
+        shared_allow_rate, shared_peek_none, shared_claim_corrupt,
+    ))
+    let corrupt = re.handle(body, Ctx.user("ana", []).with_now_ms(9000))
+    assert corrupt.contains("\"code\":\"internal\"")
+    assert !corrupt.contains("\"now\"")
+}
+
+test "r3 typescript and python clients are typed and escaped" {
+    let r = Registry.new()
+    let _a = r.register(procedure(
+        "users.create",
+        s_object([
+            field("display-name", s_text()),
+            opt_field("age", s_int_range(0, 150)),
+            field("mode", s_enum(["demo", "x*/evil"])),
+            field("big", s_int64()),
+            field("note", s_nullable(s_text())),
+            field("check", s_custom("even", "3", even_check)),
+        ]),
+        s_object([field("id", s_int64())]),
+        echo_handler,
+    ).public().describe("Create </script> user."))
+    let _b = r.add_public("class", s_any(), s_any(), echo_handler)
+
+    let ts = must_gen(gen_ts_client(r))
+    assert ts.contains("export declare const PROTOCOL_VERSION: 1;")
+    assert ts.contains("export type UsersCreateInput = { \"display-name\": string; age?: (number | undefined);")
+    assert ts.contains("mode: \"demo\" | \"x*\\u002fevil\"")
+    assert ts.contains("big: string")
+    assert ts.contains("note: (string | null)")
+    assert ts.contains("check: unknown")
+    assert ts.contains("usersCreate(params: UsersCreateInput, callOptions?: RpcCallOptions): Promise<UsersCreateOutput>;")
+    assert ts.contains("export declare function createClient(options?: RpcClientOptions): RpcClient;")
+    assert !ts.contains("</script>")
+
+    let py = must_gen(gen_python_client(r))
+    assert py.contains("UsersCreateInput = TypedDict(\"UsersCreateInput\", {")
+    assert py.contains("\"display-name\": str,")
+    assert py.contains("\"age\": NotRequired[Optional[int]],")
+    assert py.contains("\"mode\": Literal[\"demo\", \"x*/evil\"],")
+    assert py.contains("\"big\": str,")
+    assert py.contains("def users_create(self, params: UsersCreateInput, *, idempotency_key: Optional[str] = None) -> UsersCreateOutput:")
+    // A Python keyword procedure gains a trailing underscore.
+    assert py.contains("def class_(self, params: ClassInput")
+    assert py.contains("def http_transport(url, headers=None, csrf_token=None, timeout=30):")
+    assert py.contains("_SCHEMAS = json.loads(")
+    assert py.contains("class RpcError(Exception):")
+    assert !py.contains("</script>")
+
+    // Collisions and the thenable trap fail generation in the
+    // new variants too, never emit ambiguous code.
+    let colliding = Registry.new()
+    let _c = colliding.add_public("math.add", s_any(), s_any(), echo_handler)
+    let _d = colliding.add_public("math_add", s_any(), s_any(), echo_handler)
+    match gen_python_client(colliding) {
+        .Ok(_) => assert false,
+        .Err(_) => {},
+    }
+    match gen_ts_client(colliding) {
+        .Ok(_) => assert false,
+        .Err(_) => {},
+    }
+    let thenable = Registry.new()
+    let _e = thenable.add_public("then", s_any(), s_any(), echo_handler)
+    match gen_ts_client(thenable) {
+        .Ok(_) => assert false,
+        .Err(_) => {},
+    }
+}
+
+fn ctl_handler(_input: Value, _ctx: Ctx) -> Result<Value, RpcError> {
+    .Err(rpc_error_details(
+        "quota_exceeded",
+        "bad\u{1b}[31m\r\nFAKE LOG",
+        ["x\u{202e}y\u{2028}z"],
+    ))
+}
+
+test "r3 error details do not leak internal text or controls" {
+    // Directly encoded internal errors are masked at the wire
+    // step, not only when the dispatcher sanitizes a handler.
+    let direct = envelope_err(err_internal("db password hunter2")).to_json()
+    assert direct.contains("\"code\":\"internal\"")
+    assert !direct.contains("hunter2")
+    assert encode(err_internal("hunter2").to_value()).contains("internal error")
+    assert !encode(err_internal("hunter2").to_value()).contains("hunter2")
+    // Control, bidi, and line-separator characters are stripped
+    // from public handler errors.
+    let r = Registry.new()
+    let _a = r.register(procedure("ctl", s_any(), s_any(), ctl_handler).public())
+    let answer = r.call("ctl", v_null(), anon()).to_json()
+    assert answer.contains("quota_exceeded")
+    assert !answer.contains("\\u001b")
+    assert !answer.contains("\\r\\nFAKE")
+    assert !answer.contains("\\u202e")
+    assert !answer.contains("\\u2028")
+}
+
+test "r3 minimal error details hide schema and existence" {
+    let r = Registry.new()
+    let _a = r.register(procedure(
+        "secret.pay",
+        s_object([field("secret_amount", s_int_range(0, 10))]),
+        s_any(),
+        echo_handler,
+    ).require_role("admin"))
+    let _b = r.register(procedure(
+        "open.pay",
+        s_object([field("secret_amount", s_int_range(0, 10))]),
+        s_any(),
+        echo_handler,
+    ).public())
+    r.set_minimal_error_details(true)
+    // Existence oracle closed: unknown and guarded answer alike,
+    // for anonymous and signed-in callers.
+    assert code_of(r.call("secret.pay", must_decode("{}"), anon()))
+        == code_of(r.call("nope.pay", must_decode("{}"), anon()))
+    assert code_of(r.call("secret.pay", must_decode("{}"), anon()))
+        == "unauthorized"
+    assert code_of(r.call("secret.pay", must_decode("{}"), user_ctx("ana", [])))
+        == code_of(r.call("nope.pay", must_decode("{}"), user_ctx("ana", [])))
+    assert code_of(r.call("secret.pay", must_decode("{}"), user_ctx("ana", [])))
+        == "forbidden"
+    // Schema oracle closed: no field name, bound, or shape.
+    let invalid = r.call(
+        "open.pay", must_decode("{\"secret_amount\":99}"), anon(),
+    ).to_json()
+    assert invalid.contains("\"code\":\"invalid_input\"")
+    assert !invalid.contains("secret_amount")
+    assert !invalid.contains("minimum")
+    assert !invalid.contains("maximum")
+    assert !invalid.contains("10")
+    // Turning it back off restores detailed answers.
+    r.set_minimal_error_details(false)
+    assert code_of(r.call("nope.pay", must_decode("{}"), anon())) == "not_found"
+    assert r.call("open.pay", must_decode("{\"secret_amount\":99}"), anon())
+        .to_json().contains("secret_amount")
 }
