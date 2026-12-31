@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Audit fixes: UTF-8-boundary-safe slicing in codegen name shaping
+  (`name_parts`/`snake_case`/`js_literal`), transport `ascii_lower`,
+  and the rate-limiter bucket key (a >128-byte multi-byte procedure
+  name no longer panics mid-codepoint). Generated JS strict-object
+  validation uses a null-prototype declared set, so undeclared
+  `constructor`/`toString`/`__proto__` fields no longer bypass it
+  via `Object.prototype`, and the schema lookup is own-property
+  only. `rpcUnsafeInText` is a linear scan (no per-token
+  `slice(i).match`, no `BigInt` over unbounded digit runs), closing
+  an O(N^2) DoS on large responses. Cookie-authenticated GET now
+  requires a CSRF proof before decoding, so a cross-site GET riding
+  the victim's cookie can neither execute a query nor burn the
+  victim's rate quota; bearer GET is unchanged.
+
+- Toolchain: Blood 0.0.28, pinned in `workspace.blood` and CI;
+  package version remains 0.2.0 in `package.blood` (no release
+  tag yet).
 - Differential-review hardening r3: `Limits.rate_sliding_window`
   (weighted sliding-window counter) denies the fixed-window
   boundary burst; `Ctx.with_caller_scope` separates anonymous

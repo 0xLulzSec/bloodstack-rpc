@@ -1,7 +1,7 @@
 /// Runnable example for bloodstack_rpc; not part of the library.
 Package {
     name: "bloodstack_rpc_example"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "bloodstack_rpc.main"
     caps: [.Stdio]
     deps: [

@@ -1494,7 +1494,16 @@ fn Registry.consume_rate(
     let window_id = now_ms / limits.rate_window_ms
     let identity = caller_identity(ctx)
     let total_key = "t|${identity}"
-    let shown_name = if name.len() > 128 { name[0..128].clone() } else { name.clone() }
+    // Cap the bucket-key name at 128 bytes on a UTF-8 boundary:
+    // name[0..128] panics when byte 128 splits a multi-byte char.
+    let shown_name = if name.len() > 128 {
+        let cut: u64 = 128
+        loop {
+            if cut == 0 || name.is_char_boundary(cut) { break }
+            cut = cut - 1
+        }
+        name[0..cut].clone()
+    } else { name.clone() }
     let proc_key = "p|${identity}|${shown_name}"
     if r.shared_store is .Some(store) {
         let consume = store.consume_rate

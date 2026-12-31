@@ -26,10 +26,27 @@ No release tag exists yet for this package (local development version 0.2.0), so
 Package {
     name: "my_app"
     deps: [
-        Dep { name: "bloodstack_rpc", source: .Path { path: "../bloodstack-rpc" }, caps: [.Stdio] }
+        Dep { name: "bloodstack_rpc", source: .Path { path: "../bloodstack-rpc" }, caps: [] }
     ]
 }
 ```
+
+Path dependencies must be workspace members: put a `workspace.blood`
+at the common ancestor of your project and the clone, declaring both
+(a bare `../bloodstack-rpc` path dependency without it is refused by the
+toolchain):
+
+```blood
+Workspace {
+    members: ["my_app", "bloodstack-rpc"]
+    toolchain: "0.0.28"
+}
+```
+
+That is, `my_app/` (your project; replace `my_app` with its directory name)
+sits next to `bloodstack-rpc/` under that ancestor, and the `Dep` above goes in
+`my_app/package.blood`. If your layout differs, adjust the member names
+and the `Dep` path together so both still resolve to workspace members.
 
 The `.Stdio` grant covers the demo program in `main.blood`; the library
 itself needs no host access.
@@ -309,12 +326,15 @@ handler runs it enforces:
   such as `; charset=utf-8` allowed), which defeats the classic
   cross-site `text/plain` simple-request CSRF (415 otherwise).
 - **CSRF** — with a cookie policy (`http_policy_cookie(origins)`), a
-  mutation must prove it is not a cross-site form post: if the policy
+  mutation — and a GET query, which a cross-site page can trigger
+  with the victim's cookie attached — must prove it is not a
+  cross-site form post: if the policy
   carries an expected token (`with_csrf_token`), the `x-csrf-token`
   header must match it; otherwise the `x-bloodstack-rpc` custom
   header (always sent by the generated JS client), an allowlisted
   `Origin`, or `Sec-Fetch-Site: same-origin` must be present. Failure
-  is 403 `csrf_failed` and no handler runs. With bearer-token auth
+  is 403 `csrf_failed`, no handler runs, and no rate quota is
+  charged. With bearer-token auth
   (`http_policy_bearer()`) there is no ambient cookie, so no CSRF
   proof is needed; the method and content-type rules still apply.
 
@@ -537,10 +557,13 @@ with two spaces for logs.
 ## Development
 
 ```sh
-blood test --release   # 97 tests: codec, schemas, dispatch, auth, CSRF, limits, versioning, idempotency, codegen
+blood test --release   # 100 tests: codec, schemas, dispatch, auth, CSRF, limits, versioning, idempotency, codegen
 cd examples && blood run    # demo dispatch plus the generated stubs
 blood lint
 ```
+
+Requires Blood toolchain 0.0.28, pinned in `workspace.blood` and CI.
+Blood is pre-alpha; APIs may change with the language.
 
 ## License
 

@@ -178,18 +178,18 @@ pub fn http_status_for_code(code: str) -> u64 {
 }
 
 fn ascii_lower(s: str) -> str {
-    let out = ""
+    // Byte accumulation: header values may carry multi-byte UTF-8,
+    // which single-byte str slicing would cut in half and panic on.
+    let out = std.bytes.Bytes.new()
     for i in 0..s.len() {
         let b = s.byte(i)
         if b >= 65 && b <= 90 {
-            let head = std.bytes.Bytes.new()
-            head.push_byte(b + 32)
-            out.push(head.to_str() ?? "")
+            out.push_byte(b + 32)
         } else {
-            out.push(s[i..i + 1])
+            out.push_byte(b)
         }
     }
-    out
+    out.to_str() ?? ""
 }
 
 fn is_json_content_type(content_type: str) -> bool {
@@ -304,6 +304,22 @@ pub fn Registry.handle_http(
             415,
             "unsupported_media_type",
             "GET requires Content-Type: application/json when one is sent",
+        )
+    }
+    // A cookie-authenticated GET is a simple cross-site request (an
+    // <img> or no-cors fetch rides the victim's cookie): without a
+    // CSRF proof it must neither execute a query nor burn the
+    // victim's rate quota (decode-error charging included), so the
+    // proof is required before decoding. Legitimate browser clients
+    // prove intent the same way mutations do (custom header,
+    // allowlisted Origin, Sec-Fetch-Site: same-origin, or the
+    // configured x-csrf-token); bearer auth has no ambient cookie
+    // and is unaffected.
+    if method == "get" && policy.cookie_auth && !csrf_proven(req, policy) {
+        return http_error(
+            403,
+            "csrf_failed",
+            "cookie-authenticated GET needs a CSRF token, an allowlisted Origin, Sec-Fetch-Site: same-origin, or the x-bloodstack-rpc header",
         )
     }
     let request = match decode(req.body) {

@@ -93,20 +93,20 @@ fn valid_namespace(name: str) -> bool {
 
 fn name_parts(name: str) -> Vec<str> {
     let parts = Vec.new<str>()
-    let current = ""
+    // Copy whole runs between ASCII separators: slicing single bytes
+    // (name[i..i+1]) cuts multi-byte UTF-8 in half and panics.
+    let start: u64 = 0
     for i in 0..name.len() {
         let b = name.byte(i)
         if b == 46 || b == 95 || b == 45 {
-            if current.len() > 0 {
-                parts.push(current.clone())
-                current = ""
+            if i > start {
+                parts.push(name[start..i].clone())
             }
-        } else {
-            current.push(name[i..i + 1])
+            start = i + 1
         }
     }
-    if current.len() > 0 {
-        parts.push(current)
+    if name.len() > start {
+        parts.push(name[start..name.len()].clone())
     }
     if parts.len() == 0 {
         parts.push("proc")
@@ -163,11 +163,13 @@ pub fn camel_case(name: str) -> str {
 /// "math.addNumbers" -> "math_add_numbers" (separators and camel humps
 /// become `_`).
 pub fn snake_case(name: str) -> str {
-    let out = ""
+    // Accumulate bytes, never single-byte str slices: a multi-byte
+    // UTF-8 sequence passes through byte-exact instead of panicking.
+    let out = std.bytes.Bytes.new()
     let parts = name_parts(name)
     for i in 0..parts.len() {
         if i > 0 {
-            out.push("_")
+            out.push_str("_")
         }
         let part = parts[i]
         for j in 0..part.len() {
@@ -176,18 +178,16 @@ pub fn snake_case(name: str) -> str {
                 if j > 0 {
                     let prev = part.byte(j - 1)
                     if (prev >= 97 && prev <= 122) || (prev >= 48 && prev <= 57) {
-                        out.push("_")
+                        out.push_str("_")
                     }
                 }
-                let head = std.bytes.Bytes.new()
-                head.push_byte(b + 32)
-                out.push(head.to_str() ?? "")
+                out.push_byte(b + 32)
             } else {
-                out.push(part[j..j + 1])
+                out.push_byte(b)
             }
         }
     }
-    out
+    out.to_str() ?? ""
 }
 
 fn quoted(s: str) -> str {
@@ -198,15 +198,17 @@ fn quoted(s: str) -> str {
 /// breakout if the module is ever inlined).
 fn js_literal(value: Value) -> str {
     let text = encode(value)
-    let out = ""
+    // Byte accumulation: encoded text may carry multi-byte UTF-8,
+    // which single-byte str slicing would cut in half.
+    let out = std.bytes.Bytes.new()
     for i in 0..text.len() {
         if text.byte(i) == 60 {
-            out.push("\\u003c")
+            out.push_str("\\u003c")
         } else {
-            out.push(text[i..i + 1])
+            out.push_byte(text.byte(i))
         }
     }
-    out
+    out.to_str() ?? ""
 }
 
 /// A JSON-quoted string safe to embed in a JSDoc typedef comment:
@@ -455,7 +457,7 @@ fn js_validator_source() -> str {
     out.push("      return;\n")
     out.push("    case \"object\": {\n")
     out.push("      if (value === null || typeof value !== \"object\" || Array.isArray(value)) { errors.push(path + \": expected object\"); return; }\n")
-    out.push("      const declared = {};\n")
+    out.push("      const declared = Object.create(null);\n")
     out.push("      schema.fields.forEach(function (f) {\n")
     out.push("        declared[f.name] = true;\n")
     out.push("        const present = Object.prototype.hasOwnProperty.call(value, f.name) && value[f.name] !== undefined;\n")
@@ -477,21 +479,31 @@ fn js_validator_source() -> str {
     out.push("  if (value !== null && typeof value === \"object\") { return Object.keys(value).some(function (k) { return rpcUnsafeInParams(value[k], depth + 1); }); }\n")
     out.push("  return false;\n")
     out.push("}\n")
+    // Linear scan, no text.slice(i) per token (that copied the
+    // remaining response for every number: O(N^2) on a large body)
+    // and no BigInt over an unbounded digit run (a 1 MiB digit token
+    // is decided by significant-digit count / lexicographic compare).
     out.push("function rpcUnsafeInText(text) {\n")
     out.push("  let i = 0;\n")
     out.push("  while (i < text.length) {\n")
     out.push("    const c = text[i];\n")
     out.push("    if (c === \"\\\"\") { i += 1; while (i < text.length && text[i] !== \"\\\"\") { if (text[i] === \"\\\\\") { i += 1; } i += 1; } i += 1; continue; }\n")
     out.push("    if ((c >= \"0\" && c <= \"9\") || (c === \"-\" && text[i + 1] >= \"0\" && text[i + 1] <= \"9\")) {\n")
-    out.push("      const m = text.slice(i).match(/^-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?/);\n")
-    out.push("      if (m) {\n")
-    out.push("        const token = m[0];\n")
-    out.push("        if (token.indexOf(\".\") < 0 && token.indexOf(\"e\") < 0 && token.indexOf(\"E\") < 0) {\n")
-    out.push("          const n = BigInt(token);\n")
-    out.push("          if (n > 9007199254740991n || n < -9007199254740991n) { return true; }\n")
-    out.push("        }\n")
-    out.push("        i += token.length; continue;\n")
+    out.push("      let j = i;\n")
+    out.push("      if (text[j] === \"-\") { j += 1; }\n")
+    out.push("      const intStart = j;\n")
+    out.push("      while (j < text.length && text[j] >= \"0\" && text[j] <= \"9\") { j += 1; }\n")
+    out.push("      let isFloat = false;\n")
+    out.push("      if (text[j] === \".\" && text[j + 1] >= \"0\" && text[j + 1] <= \"9\") { isFloat = true; j += 1; while (j < text.length && text[j] >= \"0\" && text[j] <= \"9\") { j += 1; } }\n")
+    out.push("      if (text[j] === \"e\" || text[j] === \"E\") { let k = j + 1; if (text[k] === \"+\" || text[k] === \"-\") { k += 1; } if (text[k] >= \"0\" && text[k] <= \"9\") { isFloat = true; j = k; while (j < text.length && text[j] >= \"0\" && text[j] <= \"9\") { j += 1; } } }\n")
+    out.push("      if (!isFloat) {\n")
+    out.push("        let sig = intStart;\n")
+    out.push("        while (sig < j && text[sig] === \"0\") { sig += 1; }\n")
+    out.push("        const digits = j - sig;\n")
+    out.push("        if (digits > 16) { return true; }\n")
+    out.push("        if (digits === 16 && text.slice(sig, j) > \"9007199254740991\") { return true; }\n")
     out.push("      }\n")
+    out.push("      i = j; continue;\n")
     out.push("    }\n")
     out.push("    i += 1;\n")
     out.push("  }\n")
@@ -518,7 +530,7 @@ fn js_client_source(url: str) -> str {
     out.push("    const id = co.id === undefined ? ++nextId : co.id;\n")
     out.push("    if (!(Number.isSafeInteger(id) || (typeof id === \"string\" && id.length <= 128))) { throw new RpcError(\"bad_request\", \"id must be a safe integer or text of at most 128 chars\"); }\n")
     out.push("    const bodyParams = params === undefined ? null : params;\n")
-    out.push("    const schema = SCHEMAS[method];\n")
+    out.push("    const schema = Object.prototype.hasOwnProperty.call(SCHEMAS, method) ? SCHEMAS[method] : undefined;\n")
     out.push("    if (opts.validateInput !== false && schema) {\n")
     out.push("      const errors = [];\n")
     out.push("      rpcValidate(schema.input, bodyParams, \"$\", errors, 0);\n")

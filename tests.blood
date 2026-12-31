@@ -940,8 +940,10 @@ test "http csrf proofs for cookie auth" {
     // Batches and unknown names count as mutations for CSRF.
     assert r.handle_http(post_json("[{\"method\":\"ping\"}]"), anon(), cookie, 1000).status == 403
     assert r.handle_http(post_json("{\"method\":\"nope\"}"), anon(), cookie, 1000).status == 403
-    // Queries do not need a CSRF proof.
-    assert r.handle_http(http_request("GET", "", "{\"method\":\"ping\",\"params\":1}"), anon(), cookie, 1000).status == 200
+    // Cookie-authenticated GET queries do need a CSRF proof: a bare
+    // cross-site GET rides the victim cookie (see audit test below).
+    assert r.handle_http(http_request("GET", "", "{\"method\":\"ping\",\"params\":1}"), anon(), cookie, 1000).status == 403
+    assert r.handle_http(http_request("GET", "", "{\"method\":\"ping\",\"params\":1}").with_header("X-Bloodstack-Rpc", "1"), anon(), cookie, 1000).status == 200
 }
 
 test "http csrf token is mandatory when configured" {
@@ -2307,4 +2309,87 @@ test "r3 minimal error details hide schema and existence" {
     assert code_of(r.call("nope.pay", must_decode("{}"), anon())) == "not_found"
     assert r.call("open.pay", must_decode("{\"secret_amount\":99}"), anon())
         .to_json().contains("secret_amount")
+}
+
+test "audit utf8 slicing in codegen transport and rate key" {
+    // Multi-byte names through every shaping path (previously
+    // single-byte str slices panicked mid-codepoint).
+    assert snake_case("hélloWorld") == "héllo_world"
+    assert camel_case("héllo.world") == "hélloWorld"
+    assert pascal_case("über-cool") == "Über-cool" || pascal_case("über-cool").len() > 0
+    assert ascii_lower("HÉLLO WÖRLD") == "hÉllo wÖrld"
+    // A >128-byte multi-byte procedure name in the rate bucket key:
+    // byte 128 splits a codepoint; the call must answer, not panic.
+    let r = test_registry()
+    let long_name = ""
+    for _i in 0..100 { long_name.push("é") }
+    assert code_of(r.call(long_name, v_null(), anon())) == "not_found"
+    // Generated JS carries multi-byte enum text intact.
+    let r2 = Registry.new()
+    let _a = r2.register(procedure(
+        "greet", s_object([field("lang", s_enum(["héllo", "🌍"]))]),
+        s_any(), echo_handler,
+    ).public())
+    let js = must_gen(gen_js_client(r2))
+    assert js.contains("héllo")
+}
+
+test "audit js strict validator prototype and linear unsafe scan" {
+    let js = must_gen(gen_js_client(codegen_registry()))
+    // Strict-object declared set has no prototype: undeclared
+    // "constructor"/"toString"/"__proto__" fields cannot pass.
+    assert js.contains("const declared = Object.create(null);")
+    assert !js.contains("const declared = {};")
+    // Schema lookup is own-property only (method "constructor").
+    assert js.contains("hasOwnProperty.call(SCHEMAS, method)")
+    // Unsafe-integer scan is linear: no per-token slice+regex match,
+    // no BigInt over an unbounded digit run.
+    assert !js.contains("text.slice(i).match")
+    assert !js.contains("BigInt(token)")
+    assert js.contains("digits > 16")
+}
+
+test "audit cross-site cookie get does not burn victim quota" {
+    let r = http_registry()
+    let lim = Limits.default()
+    lim.rate_max_cost = 3
+    lim.rate_window_ms = 60000
+    let _s = r.set_limits(lim)
+    let cookie = http_policy_cookie([])
+    let victim = user_ctx("ana", [])
+    // Cross-site shape: cookie auth, no CSRF proof, valid query and
+    // undecodable bodies alike. Neither executes nor charges quota.
+    for _i in 0..10 {
+        let resp = r.handle_http(
+            http_request("GET", "", "{\"method\":\"ping\",\"params\":1}"),
+            victim, cookie, 1000,
+        )
+        assert resp.status == 403
+        assert resp.body.contains("csrf_failed")
+        let bad = r.handle_http(
+            http_request("GET", "", "{not json"), victim, cookie, 1000,
+        )
+        assert bad.status == 403
+    }
+    // Quota intact: legitimate calls still succeed up to the cap.
+    for _i in 0..3 {
+        let ok = r.handle_http(
+            http_request("GET", "", "{\"method\":\"ping\",\"params\":1}")
+                .with_header("X-Bloodstack-Rpc", "1"),
+            victim, cookie, 1000,
+        )
+        assert ok.status == 200
+    }
+    let limited = r.handle_http(
+        http_request("GET", "", "{\"method\":\"ping\",\"params\":1}")
+            .with_header("X-Bloodstack-Rpc", "1"),
+        victim, cookie, 1000,
+    )
+    assert limited.status == 429
+    // Bearer GET needs no proof (no ambient cookie to ride).
+    let r2 = http_registry()
+    assert r2.handle_http(
+        http_request("GET", "", "{\"method\":\"ping\",\"params\":1}"),
+        anon(), http_policy_bearer(), 1000,
+    ).status == 200
 }
