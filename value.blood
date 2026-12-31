@@ -1,0 +1,156 @@
+namespace bloodstack_rpc
+
+// bloodstack-rpc: typed server functions (RPC) in pure Blood.
+// This file holds the dynamic value type every procedure speaks in,
+// plus small constructors and accessors for building and reading values.
+
+/// A JSON-shaped dynamic value: the wire type for inputs and outputs.
+/// Object keys keep insertion order.
+pub enum Value {
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Text(str)
+    List(Vec<Value>)
+    Object(Map<str, Value>)
+}
+
+pub fn v_null() -> Value { .Null }
+pub fn v_bool(b: bool) -> Value { .Bool(b) }
+pub fn v_int(n: i64) -> Value { .Int(n) }
+pub fn v_float(x: f64) -> Value { .Float(x) }
+pub fn v_text(s: str) -> Value { .Text(s.clone()) }
+pub fn v_list(items: Vec<Value>) -> Value { .List(items.clone()) }
+pub fn v_object(fields: Map<str, Value>) -> Value { .Object(fields.clone()) }
+
+/// An empty object value, ready for `Value.set`.
+pub fn v_obj() -> Value { .Object(Map.new<str, Value>()) }
+
+/// The kind name of a value: "null", "bool", "int", "float", "text",
+/// "list", or "object". Used in validation messages.
+pub fn Value.kind(v: Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool(_) => "bool",
+        .Int(_) => "int",
+        .Float(_) => "float",
+        .Text(_) => "text",
+        .List(_) => "list",
+        .Object(_) => "object",
+    }
+}
+
+pub fn Value.is_null(v: Value) -> bool { v is .Null }
+
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v { .Bool(b) => .Some(b), _ => .None }
+}
+
+/// Integers only; a float with a whole value does not coerce.
+pub fn Value.as_int(v: Value) -> Option<i64> {
+    match v { .Int(n) => .Some(n), _ => .None }
+}
+
+/// Floats, with integers promoted.
+pub fn Value.as_float(v: Value) -> Option<f64> {
+    match v {
+        .Float(x) => .Some(x),
+        .Int(n) => .Some(n.to_f64()),
+        _ => .None,
+    }
+}
+
+pub fn Value.as_text(v: Value) -> Option<str> {
+    match v { .Text(s) => .Some(s.clone()), _ => .None }
+}
+
+pub fn Value.as_list(v: Value) -> Option<Vec<Value>> {
+    match v { .List(items) => .Some(items.clone()), _ => .None }
+}
+
+pub fn Value.as_object(v: Value) -> Option<Map<str, Value>> {
+    match v { .Object(fields) => .Some(fields.clone()), _ => .None }
+}
+
+/// Field lookup on an object value; `.None` for other kinds or absent keys.
+pub fn Value.get(v: Value, key: str) -> Option<Value> {
+    match v {
+        .Object(fields) => fields.get_cloned(key),
+        _ => .None,
+    }
+}
+
+/// Index lookup on a list value; `.None` for other kinds or out of range.
+pub fn Value.at(v: Value, index: u64) -> Option<Value> {
+    match v {
+        .List(items) => items.get_cloned(index),
+        _ => .None,
+    }
+}
+
+/// Length of a list or object value; 0 for other kinds.
+pub fn Value.len(v: Value) -> u64 {
+    match v {
+        .List(items) => items.len(),
+        .Object(fields) => fields.len(),
+        _ => 0,
+    }
+}
+
+/// Set a field on an object value in place. Returns false when the value
+/// is not an object (the value is left untouched).
+pub fn Value.set(mut v: Value, key: str, item: Value) -> bool {
+    match v {
+        .Object(bound) => {
+            let fields = bound.clone()
+            fields.insert(key.clone(), item.clone())
+            v = .Object(fields)
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Append to a list value in place. Returns false when the value is not
+/// a list (the value is left untouched).
+pub fn Value.push(mut v: Value, item: Value) -> bool {
+    match v {
+        .List(bound) => {
+            let items = bound.clone()
+            items.push(item.clone())
+            v = .List(items)
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Structural equality. Floats compare with `==`, so NaN is unequal to
+/// itself; an int never equals a float.
+pub fn value_eq(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Int(x), .Int(y)) => x == y,
+        (.Float(x), .Float(y)) => x == y,
+        (.Text(x), .Text(y)) => x == y,
+        (.List(xs), .List(ys)) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !value_eq(xs[i], ys[i]) { return false }
+            }
+            true
+        }
+        (.Object(xs), .Object(ys)) => {
+            if xs.len() != ys.len() { return false }
+            for k in xs.keys_view() {
+                let yv = ys.get_cloned(k)
+                if yv is .None { return false }
+                if !value_eq(xs.get_cloned(k) ?? .Null, yv ?? .Null) { return false }
+            }
+            true
+        }
+        _ => false,
+    }
+}

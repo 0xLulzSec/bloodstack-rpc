@@ -1,0 +1,333 @@
+namespace bloodstack_rpc
+
+// Schemas describe the shape of a procedure's input and output. The same
+// schema drives runtime validation on the server and the generated
+// client stubs, so the two cannot drift apart.
+//
+// Validation collects every problem it finds (it does not stop at the
+// first) and reports each with a path: `$.user.tags[2]: expected text,
+// got int`. An `Int` schema accepts only integers; a `Float` schema
+// accepts integers too and treats them as floats. Text length limits
+// count Unicode characters, not bytes.
+
+pub enum Schema {
+    Any
+    Bool
+    Int { min: Option<i64>, max: Option<i64> }
+    Float { min: Option<f64>, max: Option<f64> }
+    Text { min_len: u64, max_len: Option<u64> }
+    Enum(Vec<str>)
+    List { items: Box<Schema>, min_len: u64, max_len: Option<u64> }
+    Object { fields: Vec<Field>, strict: bool }
+    /// The value may be absent (an object field) or null.
+    Optional(Box<Schema>)
+    /// The value may be null, but the field itself must be present.
+    Nullable(Box<Schema>)
+}
+
+pub struct Field {
+    name: str
+    schema: Schema
+    required: bool
+}
+
+// ---------- constructors ----------
+
+pub fn s_any() -> Schema { .Any }
+pub fn s_bool() -> Schema { .Bool }
+pub fn s_int() -> Schema { .Int { min: .None, max: .None } }
+
+pub fn s_int_range(min: i64, max: i64) -> Schema {
+    .Int { min: .Some(min), max: .Some(max) }
+}
+
+pub fn s_int_min(min: i64) -> Schema { .Int { min: .Some(min), max: .None } }
+pub fn s_int_max(max: i64) -> Schema { .Int { min: .None, max: .Some(max) } }
+pub fn s_float() -> Schema { .Float { min: .None, max: .None } }
+
+pub fn s_float_range(min: f64, max: f64) -> Schema {
+    .Float { min: .Some(min), max: .Some(max) }
+}
+
+pub fn s_text() -> Schema { .Text { min_len: 0, max_len: .None } }
+
+pub fn s_text_len(min_len: u64, max_len: u64) -> Schema {
+    .Text { min_len: min_len, max_len: .Some(max_len) }
+}
+
+/// Text restricted to a fixed set of allowed values.
+pub fn s_enum(values: Vec<str>) -> Schema { .Enum(values.clone()) }
+
+pub fn s_list(items: Schema) -> Schema {
+    .List { items: Box.new(items.clone()), min_len: 0, max_len: .None }
+}
+
+pub fn s_list_len(items: Schema, min_len: u64, max_len: u64) -> Schema {
+    .List { items: Box.new(items.clone()), min_len: min_len, max_len: .Some(max_len) }
+}
+
+/// An object schema. Unknown fields are allowed and passed through.
+pub fn s_object(fields: Vec<Field>) -> Schema {
+    .Object { fields: fields.clone(), strict: false }
+}
+
+/// An object schema that rejects fields it does not declare.
+pub fn s_object_strict(fields: Vec<Field>) -> Schema {
+    .Object { fields: fields.clone(), strict: true }
+}
+
+pub fn s_optional(inner: Schema) -> Schema { .Optional(Box.new(inner.clone())) }
+pub fn s_nullable(inner: Schema) -> Schema { .Nullable(Box.new(inner.clone())) }
+
+/// A required object field.
+pub fn field(name: str, schema: Schema) -> Field {
+    Field { name: name.clone(), schema: schema.clone(), required: true }
+}
+
+/// An object field that may be left out entirely.
+pub fn opt_field(name: str, schema: Schema) -> Field {
+    Field { name: name.clone(), schema: .Optional(Box.new(schema.clone())), required: false }
+}
+
+/// The short kind name of a schema, for messages and introspection.
+pub fn Schema.kind(s: Schema) -> str {
+    match s {
+        .Any => "any",
+        .Bool => "bool",
+        .Int { .. } => "int",
+        .Float { .. } => "float",
+        .Text { .. } => "text",
+        .Enum(_) => "enum",
+        .List { .. } => "list",
+        .Object { .. } => "object",
+        .Optional(_) => "optional",
+        .Nullable(_) => "nullable",
+    }
+}
+
+// ---------- validation ----------
+
+/// Validate a value against a schema. On failure the error holds every
+/// problem found, each prefixed with its path (`$` is the root).
+pub fn validate(schema: Schema, value: Value) -> Result<(), Vec<str>> {
+    let errors = Vec.new<str>()
+    check_value(schema, value, "$", mut errors)
+    if errors.len() == 0 {
+        .Ok(())
+    } else {
+        .Err(errors)
+    }
+}
+
+pub fn is_valid(schema: Schema, value: Value) -> bool {
+    match validate(schema, value) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn type_error(mut errors: Vec<str>, path: str, expected: str, value: Value) {
+    errors.push("${path}: expected ${expected}, got ${value.kind()}")
+}
+
+fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() {
+        n = n + 1
+    }
+    n
+}
+
+fn check_value(schema: Schema, value: Value, path: str, mut errors: Vec<str>) {
+    match schema {
+        .Any => {}
+        .Bool => {
+            if value.as_bool() is .None {
+                type_error(mut errors, path, "bool", value)
+            }
+        }
+        .Int { min, max } => {
+            let n = value.as_int()
+            if n is .None {
+                type_error(mut errors, path, "int", value)
+            } else {
+                let v = n ?? 0
+                if min is .Some(lo) && v < lo {
+                    errors.push("${path}: ${v} is below the minimum ${lo}")
+                }
+                if max is .Some(hi) && v > hi {
+                    errors.push("${path}: ${v} is above the maximum ${hi}")
+                }
+            }
+        }
+        .Float { min, max } => {
+            let x = value.as_float()
+            if x is .None {
+                type_error(mut errors, path, "float", value)
+            } else {
+                let v = x ?? 0.0
+                if v != v {
+                    errors.push("${path}: NaN is not a valid float here")
+                }
+                if min is .Some(lo) && v < lo {
+                    errors.push("${path}: ${v} is below the minimum ${lo}")
+                }
+                if max is .Some(hi) && v > hi {
+                    errors.push("${path}: ${v} is above the maximum ${hi}")
+                }
+            }
+        }
+        .Text { min_len, max_len } => {
+            let t = value.as_text()
+            if t is .None {
+                type_error(mut errors, path, "text", value)
+            } else {
+                let n = char_count(t ?? "")
+                if n < min_len {
+                    errors.push("${path}: text of ${n} characters is shorter than the minimum ${min_len}")
+                }
+                if max_len is .Some(hi) && n > hi {
+                    errors.push("${path}: text of ${n} characters is longer than the maximum ${hi}")
+                }
+            }
+        }
+        .Enum(values) => {
+            let t = value.as_text()
+            if t is .None {
+                type_error(mut errors, path, "one of the allowed text values", value)
+            } else if !values.contains(t ?? "") {
+                let shown = t ?? ""
+                let allowed = join_text(values, ", ")
+                errors.push("${path}: '${shown}' is not one of the allowed values (${allowed})")
+            }
+        }
+        .List { items, min_len, max_len } => {
+            let list = value.as_list()
+            if list is .None {
+                type_error(mut errors, path, "list", value)
+            } else {
+                let xs = list ?? Vec.new<Value>()
+                if xs.len() < min_len {
+                    errors.push("${path}: list of ${xs.len()} items is shorter than the minimum ${min_len}")
+                }
+                if max_len is .Some(hi) && xs.len() > hi {
+                    errors.push("${path}: list of ${xs.len()} items is longer than the maximum ${hi}")
+                }
+                for i in 0..xs.len() {
+                    check_value(items.get(), xs[i], "${path}[${i}]", mut errors)
+                }
+            }
+        }
+        .Object { fields, strict } => {
+            let obj = value.as_object()
+            if obj is .None {
+                type_error(mut errors, path, "object", value)
+            } else {
+                let map = obj ?? Map.new<str, Value>()
+                for f in fields {
+                    let present = map.get_cloned(f.name)
+                    if present is .None {
+                        if f.required {
+                            errors.push("${path}.${f.name}: required field is absent")
+                        }
+                    } else {
+                        check_value(f.schema, present ?? .Null, "${path}.${f.name}", mut errors)
+                    }
+                }
+                if strict {
+                    for k in map.keys_view() {
+                        let declared = false
+                        for f in fields {
+                            if f.name == k { declared = true }
+                        }
+                        if !declared {
+                            errors.push("${path}.${k}: field is not declared in the schema")
+                        }
+                    }
+                }
+            }
+        }
+        .Optional(inner) => {
+            if !value.is_null() {
+                check_value(inner.get(), value, path, mut errors)
+            }
+        }
+        .Nullable(inner) => {
+            if !value.is_null() {
+                check_value(inner.get(), value, path, mut errors)
+            }
+        }
+    }
+}
+
+fn join_text(parts: Vec<str>, sep: str) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(sep) }
+        out.push(parts[i])
+    }
+    out
+}
+
+// ---------- schema as a value (introspection / code generation) ----------
+
+/// Describe a schema as a `Value`, e.g. for an introspection endpoint or
+/// for feeding another generator.
+pub fn schema_value(schema: Schema) -> Value {
+    let out = v_obj()
+    match schema {
+        .Any => { out.set("kind", v_text("any")) }
+        .Bool => { out.set("kind", v_text("bool")) }
+        .Int { min, max } => {
+            out.set("kind", v_text("int"))
+            if min is .Some(lo) { out.set("min", v_int(lo)) }
+            if max is .Some(hi) { out.set("max", v_int(hi)) }
+        }
+        .Float { min, max } => {
+            out.set("kind", v_text("float"))
+            if min is .Some(lo) { out.set("min", v_float(lo)) }
+            if max is .Some(hi) { out.set("max", v_float(hi)) }
+        }
+        .Text { min_len, max_len } => {
+            out.set("kind", v_text("text"))
+            if min_len > 0 { out.set("min_len", v_int(min_len.to_i64())) }
+            if max_len is .Some(hi) { out.set("max_len", v_int(hi.to_i64())) }
+        }
+        .Enum(values) => {
+            out.set("kind", v_text("enum"))
+            let list = Vec.new<Value>()
+            for v in values {
+                list.push(v_text(v))
+            }
+            out.set("values", v_list(list))
+        }
+        .List { items, min_len, max_len } => {
+            out.set("kind", v_text("list"))
+            out.set("items", schema_value(items.get()))
+            if min_len > 0 { out.set("min_len", v_int(min_len.to_i64())) }
+            if max_len is .Some(hi) { out.set("max_len", v_int(hi.to_i64())) }
+        }
+        .Object { fields, strict } => {
+            out.set("kind", v_text("object"))
+            out.set("strict", v_bool(strict))
+            let list = Vec.new<Value>()
+            for f in fields {
+                let fv = v_obj()
+                fv.set("name", v_text(f.name))
+                fv.set("required", v_bool(f.required))
+                fv.set("schema", schema_value(f.schema))
+                list.push(fv)
+            }
+            out.set("fields", v_list(list))
+        }
+        .Optional(inner) => {
+            out.set("kind", v_text("optional"))
+            out.set("inner", schema_value(inner.get()))
+        }
+        .Nullable(inner) => {
+            out.set("kind", v_text("nullable"))
+            out.set("inner", schema_value(inner.get()))
+        }
+    }
+    out
+}

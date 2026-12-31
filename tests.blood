@@ -1,0 +1,530 @@
+namespace bloodstack_rpc
+
+// ---------- helpers ----------
+
+fn must_decode(text: str) -> Value {
+    match decode(text) {
+        .Ok(v) => v,
+        .Err(e) => {
+            assert false
+            v_text(e)
+        }
+    }
+}
+
+fn errors_of(schema: Schema, value: Value) -> Vec<str> {
+    match validate(schema, value) {
+        .Ok(_) => Vec.new<str>(),
+        .Err(problems) => problems,
+    }
+}
+
+fn any_error_contains(problems: Vec<str>, needle: str) -> bool {
+    for p in problems {
+        if p.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+fn echo_handler(input: Value, _ctx: Ctx) -> Result<Value, RpcError> {
+    .Ok(input.clone())
+}
+
+fn fail_handler(_input: Value, _ctx: Ctx) -> Result<Value, RpcError> {
+    .Err(rpc_error("quota_exceeded", "slow down"))
+}
+
+fn wrong_output_handler(_input: Value, _ctx: Ctx) -> Result<Value, RpcError> {
+    .Ok(v_text("not an object"))
+}
+
+fn whoami_handler(_input: Value, ctx: Ctx) -> Result<Value, RpcError> {
+    let out = v_obj()
+    out.set("principal", v_text(ctx.principal ?? "anonymous"))
+    .Ok(out)
+}
+
+fn deny_secret_hook(name: str, ctx: Ctx) -> Result<(), RpcError> {
+    if name == "secret" && (ctx.principal ?? "") != "root" {
+        .Err(err_forbidden("the hook said no"))
+    } else {
+        .Ok(())
+    }
+}
+
+fn test_registry() -> Registry {
+    let r = Registry.new()
+    let _a = r.add("echo", s_any(), s_any(), echo_handler)
+    let _b = r.add("fail", s_any(), s_any(), fail_handler)
+    let _c = r.register(procedure(
+        "broken",
+        s_any(),
+        s_object([field("n", s_int())]),
+        wrong_output_handler,
+    ))
+    let _d = r.register(procedure(
+        "whoami",
+        s_object([]),
+        s_object([field("principal", s_text())]),
+        whoami_handler,
+    ).require_auth())
+    let _e = r.register(procedure(
+        "secret",
+        s_object([]),
+        s_object([field("principal", s_text())]),
+        whoami_handler,
+    ).require_role("admin"))
+    r
+}
+
+// ---------- JSON codec ----------
+
+test "json round trip nested" {
+    let text = "{\"a\":[1,2.5,true,null,\"x\"],\"b\":{\"c\":[]},\"d\":{}}"
+    let v = must_decode(text)
+    assert encode(v) == text
+    assert value_eq(v, must_decode(encode(v)))
+}
+
+test "json scalars" {
+    assert must_decode("null").is_null()
+    assert must_decode("true").as_bool() ?? false
+    assert !(must_decode("false").as_bool() ?? true)
+    assert (must_decode("-42").as_int() ?? 0) == -42
+    assert (must_decode("0").as_int() ?? 9) == 0
+    let f = must_decode("1.5e2").as_float() ?? 0.0
+    assert f > 149.9 && f < 150.1
+    assert must_decode("  [ 1 , 2 ]  ").len() == 2
+}
+
+test "json big integer becomes float" {
+    let v = must_decode("99999999999999999999999")
+    assert v.kind() == "float"
+    let w = must_decode("9223372036854775807")
+    assert (w.as_int() ?? 0) == 9223372036854775807
+}
+
+test "json string escapes" {
+    let v = must_decode("\"a\\nb\\t\\\"c\\\\d\\/e\\u0041\"")
+    assert (v.as_text() ?? "") == "a\nb\t\"c\\d/eA"
+    assert encode(v_text("a\nb\"c\\d")) == "\"a\\nb\\\"c\\\\d\""
+    assert encode(v_text("\u{1}")) == "\"\\u0001\""
+}
+
+test "json unicode and surrogate pairs" {
+    let v = must_decode("\"caf\\u00e9 \\ud83d\\ude00\"")
+    let s = v.as_text() ?? ""
+    assert s.contains("café")
+    assert s.len() == 10
+    assert encode(v) == "\"café 😀\""
+}
+
+test "json duplicate keys keep last" {
+    let v = must_decode("{\"a\":1,\"a\":2}")
+    assert ((v.get("a") ?? v_int(0)).as_int() ?? 0) == 2
+    assert v.len() == 1
+}
+
+test "json decode errors" {
+    let bad = ["", "{", "[1,]", "{\"a\":}", "tru", "01", "1.", "1e",
+        "\"unterminated", "\"bad\\xescape\"", "\"\\ud83d alone\"",
+        "\"\\ude00\"", "{} extra", "{a:1}", "[1 2]", "-", "+1", ".5"]
+    for text in bad {
+        match decode(text) {
+            .Ok(_) => assert false,
+            .Err(msg) => assert msg.contains("parse error at byte"),
+        }
+    }
+}
+
+test "json depth limit" {
+    let deep = ""
+    for _ in 0..200 {
+        deep.push("[")
+    }
+    for _ in 0..200 {
+        deep.push("]")
+    }
+    match decode(deep) {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("128"),
+    }
+    let shallow = must_decode("[[[[1]]]]")
+    assert shallow.len() == 1
+}
+
+test "json encode floats and non-finite" {
+    assert encode(v_float(2.5)) == "2.5"
+    assert encode(v_float(4.0)) == "4.0"
+    let inf: f64 = 1.0 / 0.0
+    assert encode(v_float(inf)) == "null"
+    match encode_checked(v_float(inf)) {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("non-finite"),
+    }
+    match encode_checked(v_int(3)) {
+        .Ok(s) => assert s == "3",
+        .Err(_) => assert false,
+    }
+}
+
+test "json pretty" {
+    let v = must_decode("{\"a\":[1,2]}")
+    let pretty = encode_pretty(v)
+    assert pretty.contains("\n  \"a\": [")
+    assert value_eq(must_decode(pretty), v)
+}
+
+// ---------- values ----------
+
+test "value accessors" {
+    let obj = v_obj()
+    assert obj.set("n", v_int(7))
+    assert obj.set("s", v_text("hi"))
+    assert ((obj.get("n") ?? v_int(0)).as_int() ?? 0) == 7
+    assert obj.get("absent") is .None
+    assert obj.len() == 2
+    assert obj.kind() == "object"
+    let list = v_list([])
+    assert list.push(v_bool(true))
+    assert list.len() == 1
+    assert (list.at(0) ?? v_bool(false)).as_bool() ?? false
+    assert list.at(5) is .None
+    let not_obj = v_int(1)
+    assert !not_obj.set("x", v_int(2))
+    assert !not_obj.push(v_int(2))
+    assert (v_int(3).as_float() ?? 0.0) > 2.9
+    assert v_float(3.0).as_int() is .None
+}
+
+test "value equality" {
+    assert value_eq(must_decode("{\"a\":[1,\"x\"]}"), must_decode("{\"a\":[1,\"x\"]}"))
+    assert !value_eq(v_int(1), v_float(1.0))
+    assert !value_eq(must_decode("[1,2]"), must_decode("[2,1]"))
+    assert !value_eq(must_decode("{\"a\":1}"), must_decode("{\"a\":1,\"b\":2}"))
+}
+
+// ---------- schemas ----------
+
+test "schema primitives" {
+    assert is_valid(s_bool(), v_bool(true))
+    assert !is_valid(s_bool(), v_int(1))
+    assert is_valid(s_int(), v_int(-3))
+    assert !is_valid(s_int(), v_float(3.0))
+    assert is_valid(s_float(), v_int(3))
+    assert is_valid(s_float(), v_float(3.5))
+    assert is_valid(s_text(), v_text("x"))
+    assert is_valid(s_any(), v_null())
+}
+
+test "schema ranges" {
+    let age = s_int_range(0, 150)
+    assert is_valid(age, v_int(30))
+    assert any_error_contains(errors_of(age, v_int(-1)), "below the minimum 0")
+    assert any_error_contains(errors_of(age, v_int(151)), "above the maximum 150")
+    let ratio = s_float_range(0.0, 1.0)
+    assert any_error_contains(errors_of(ratio, v_float(1.5)), "above the maximum")
+}
+
+test "schema text length counts characters" {
+    let name = s_text_len(2, 4)
+    assert is_valid(name, v_text("café"))
+    assert !is_valid(name, v_text("x"))
+    assert !is_valid(name, v_text("abcde"))
+    assert any_error_contains(errors_of(name, v_text("x")), "shorter than the minimum 2")
+}
+
+test "schema enum" {
+    let mode = s_enum(["demo", "live"])
+    assert is_valid(mode, v_text("live"))
+    let problems = errors_of(mode, v_text("test"))
+    assert any_error_contains(problems, "not one of the allowed values (demo, live)")
+    assert !is_valid(mode, v_int(1))
+}
+
+test "schema list" {
+    let tags = s_list_len(s_text(), 1, 3)
+    assert is_valid(tags, must_decode("[\"a\",\"b\"]"))
+    assert !is_valid(tags, must_decode("[]"))
+    assert !is_valid(tags, must_decode("[\"a\",\"b\",\"c\",\"d\"]"))
+    let problems = errors_of(tags, must_decode("[\"a\",2,true]"))
+    assert problems.len() == 2
+    assert any_error_contains(problems, "$[1]: expected text, got int")
+    assert any_error_contains(problems, "$[2]: expected text, got bool")
+}
+
+test "schema object fields" {
+    let user = s_object([
+        field("name", s_text()),
+        field("age", s_int_min(0)),
+        opt_field("nick", s_text()),
+    ])
+    assert is_valid(user, must_decode("{\"name\":\"Ana\",\"age\":30}"))
+    assert is_valid(user, must_decode("{\"name\":\"Ana\",\"age\":30,\"nick\":null,\"extra\":1}"))
+    let problems = errors_of(user, must_decode("{\"age\":-2}"))
+    assert problems.len() == 2
+    assert any_error_contains(problems, "$.name: required field is absent")
+    assert any_error_contains(problems, "$.age: -2 is below the minimum 0")
+}
+
+test "schema strict object" {
+    let point = s_object_strict([field("x", s_int()), field("y", s_int())])
+    assert is_valid(point, must_decode("{\"x\":1,\"y\":2}"))
+    let problems = errors_of(point, must_decode("{\"x\":1,\"y\":2,\"z\":3}"))
+    assert any_error_contains(problems, "$.z: field is not declared")
+}
+
+test "schema nested paths" {
+    let schema = s_object([
+        field("user", s_object([
+            field("tags", s_list(s_text())),
+        ])),
+    ])
+    let problems = errors_of(schema, must_decode("{\"user\":{\"tags\":[\"ok\",5]}}"))
+    assert any_error_contains(problems, "$.user.tags[1]: expected text, got int")
+}
+
+test "schema optional and nullable" {
+    assert is_valid(s_optional(s_int()), v_null())
+    assert is_valid(s_optional(s_int()), v_int(1))
+    assert !is_valid(s_optional(s_int()), v_text("x"))
+    assert is_valid(s_nullable(s_int()), v_null())
+    let schema = s_object([field("note", s_nullable(s_text()))])
+    assert is_valid(schema, must_decode("{\"note\":null}"))
+    assert !is_valid(schema, must_decode("{}"))
+}
+
+test "schema value description" {
+    let described = schema_value(s_object([field("a", s_int_range(1, 9))]))
+    assert encode(described).contains("\"kind\":\"object\"")
+    assert encode(described).contains("\"min\":1")
+    assert s_list(s_text()).kind() == "list"
+}
+
+// ---------- registry and dispatch ----------
+
+test "register validation" {
+    let r = Registry.new()
+    match r.add("echo", s_any(), s_any(), echo_handler) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    match r.add("echo", s_any(), s_any(), echo_handler) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message.contains("already registered"),
+    }
+    for bad_name in ["", ".lead", "trail.", "has space", "sla/sh"] {
+        match r.add(bad_name, s_any(), s_any(), echo_handler) {
+            .Ok(_) => assert false,
+            .Err(_) => {},
+        }
+    }
+    assert r.has("echo")
+    assert !r.has("nope")
+    assert r.count() == 1
+    assert valid_proc_name("math.add-2_x")
+}
+
+test "call success and not found" {
+    let r = test_registry()
+    let env = r.call("echo", v_int(41), Ctx.anonymous())
+    assert env.ok
+    assert (env.result.as_int() ?? 0) == 41
+    assert env.to_json() == "{\"ok\":true,\"result\":41}"
+    let absent = r.call("nope", v_null(), Ctx.anonymous())
+    assert !absent.ok
+    assert (absent.error ?? err_handler("x")).code == "not_found"
+}
+
+test "call invalid input collects details" {
+    let r = Registry.new()
+    let _a = r.add(
+        "add",
+        s_object([field("a", s_int()), field("b", s_int())]),
+        s_any(),
+        echo_handler,
+    )
+    let env = r.call("add", must_decode("{\"a\":\"x\"}"), Ctx.anonymous())
+    assert !env.ok
+    let err = env.error ?? err_handler("x")
+    assert err.code == "invalid_input"
+    assert err.details.len() == 2
+    assert env.to_json().contains("\"code\":\"invalid_input\"")
+}
+
+test "call handler error passes through" {
+    let r = test_registry()
+    let env = r.call("fail", v_null(), Ctx.anonymous())
+    assert !env.ok
+    let err = env.error ?? err_handler("x")
+    assert err.code == "quota_exceeded"
+    assert err.message == "slow down"
+}
+
+test "call invalid output is caught" {
+    let r = test_registry()
+    let env = r.call("broken", v_null(), Ctx.anonymous())
+    assert !env.ok
+    assert (env.error ?? err_handler("x")).code == "invalid_output"
+}
+
+test "auth requirements" {
+    let r = test_registry()
+    let anon = Ctx.anonymous()
+    let user = Ctx.user("ana", [])
+    let admin = Ctx.user("root", ["admin"])
+    assert (r.call("whoami", v_obj(), anon).error ?? err_handler("x")).code == "unauthorized"
+    assert r.call("whoami", v_obj(), user).ok
+    assert (r.call("secret", v_obj(), anon).error ?? err_handler("x")).code == "unauthorized"
+    assert (r.call("secret", v_obj(), user).error ?? err_handler("x")).code == "forbidden"
+    let ok = r.call("secret", v_obj(), admin)
+    assert ok.ok
+    assert ((ok.result.get("principal") ?? v_text("")).as_text() ?? "") == "root"
+}
+
+test "auth hook can deny" {
+    let r = test_registry()
+    r.set_auth_hook(deny_secret_hook)
+    let admin = Ctx.user("ana", ["admin"])
+    let denied = r.call("secret", v_obj(), admin)
+    assert !denied.ok
+    assert (denied.error ?? err_handler("x")).message == "the hook said no"
+    assert r.call("secret", v_obj(), Ctx.user("root", ["admin"])).ok
+    assert r.call("echo", v_int(1), Ctx.anonymous()).ok
+}
+
+test "ctx helpers" {
+    let ctx = Ctx.user("ana", ["admin", "editor"]).with_meta("locale", "id")
+    assert ctx.is_authenticated()
+    assert ctx.has_role("editor")
+    assert !ctx.has_role("owner")
+    assert (ctx.meta.get_cloned("locale") ?? "") == "id"
+    assert !Ctx.anonymous().is_authenticated()
+}
+
+test "describe lists procedures" {
+    let r = test_registry()
+    let described = r.describe()
+    let text = encode(described)
+    assert text.contains("\"name\":\"echo\"")
+    assert text.contains("\"auth\":\"authenticated\"")
+    assert text.contains("\"role\":\"admin\"")
+    assert r.names().len() == 5
+    assert r.names()[0] == "echo"
+}
+
+// ---------- request handling ----------
+
+test "handle request with id" {
+    let r = test_registry()
+    let answer = r.handle(
+        "{\"method\":\"echo\",\"params\":{\"x\":1},\"id\":\"req-9\"}",
+        Ctx.anonymous(),
+    )
+    assert answer == "{\"ok\":true,\"result\":{\"x\":1},\"id\":\"req-9\"}"
+}
+
+test "handle defaults params to null" {
+    let r = test_registry()
+    let answer = r.handle("{\"method\":\"echo\"}", Ctx.anonymous())
+    assert answer == "{\"ok\":true,\"result\":null}"
+}
+
+test "handle bad requests" {
+    let r = test_registry()
+    let anon = Ctx.anonymous()
+    assert r.handle("not json", anon).contains("\"code\":\"bad_request\"")
+    assert r.handle("{}", anon).contains("text 'method' field")
+    assert r.handle("{\"method\":42}", anon).contains("text 'method' field")
+    assert r.handle("[]", anon).contains("must not be empty")
+    assert r.handle("42", anon).contains("\"code\":\"bad_request\"")
+}
+
+test "handle batch" {
+    let r = test_registry()
+    let answer = r.handle(
+        "[{\"method\":\"echo\",\"params\":1,\"id\":1},{\"method\":\"nope\",\"id\":2}]",
+        Ctx.anonymous(),
+    )
+    let parsed = must_decode(answer)
+    assert parsed.len() == 2
+    assert ((parsed.at(0) ?? v_null()).get("ok") ?? v_bool(false)).as_bool() ?? false
+    assert (((parsed.at(1) ?? v_null()).get("id") ?? v_int(0)).as_int() ?? 0) == 2
+}
+
+test "call json" {
+    let r = test_registry()
+    assert r.call_json("echo", "[1,2]", Ctx.anonymous()) == "{\"ok\":true,\"result\":[1,2]}"
+    assert r.call_json("echo", "[1,", Ctx.anonymous()).contains("bad_request")
+}
+
+// ---------- code generation ----------
+
+test "name shaping" {
+    assert pascal_case("math.add_numbers") == "MathAddNumbers"
+    assert camel_case("math.add_numbers") == "mathAddNumbers"
+    assert snake_case("math.addNumbers") == "math_add_numbers"
+    assert snake_case("MathAddInput") == "math_add_input"
+    assert camel_case("greet") == "greet"
+}
+
+fn codegen_registry() -> Registry {
+    let r = Registry.new()
+    let _a = r.register(procedure(
+        "users.create",
+        s_object_strict([
+            field("name", s_text_len(1, 40)),
+            field("age", s_int_range(0, 150)),
+            opt_field("tags", s_list(s_text())),
+            field("address", s_object([
+                field("city", s_text()),
+                opt_field("zip", s_text()),
+            ])),
+            field("mode", s_enum(["demo", "live"])),
+            field("score", s_nullable(s_float())),
+        ]),
+        s_object([
+            field("id", s_int()),
+            field("friends", s_list(s_object([field("name", s_text())]))),
+        ]),
+        echo_handler,
+    ).describe("Create a user."))
+    let _b = r.add("ping", s_any(), s_text(), echo_handler)
+    r
+}
+
+test "js client generation" {
+    let js = gen_js_client(codegen_registry())
+    assert js.contains("export class RpcError extends Error")
+    assert js.contains("export function createClient(options)")
+    assert js.contains("usersCreate: (params) => call(\"users.create\", params)")
+    assert js.contains("@typedef {{name: string, age: number")
+    assert js.contains("tags?: (Array<string>|undefined)")
+    assert js.contains("mode: \"demo\"|\"live\"")
+    assert js.contains("score: (number|null)")
+    assert js.contains("friends: Array<{name: string}>")
+    assert js.contains("const url = opts.url || \"/rpc\";")
+    assert js.contains("// Create a user.")
+    let custom = gen_js_client_at(codegen_registry(), "https://example.test/api")
+    assert custom.contains("\"https://example.test/api\"")
+}
+
+test "blood client generation" {
+    let src = gen_blood_client(codegen_registry(), "my_client")
+    assert src.contains("namespace my_client")
+    assert src.contains("pub transport: fn(str) -> Result<str, str>")
+    assert src.contains("pub struct UsersCreateInput {")
+    assert src.contains("pub name: str")
+    assert src.contains("pub age: i64")
+    assert src.contains("pub tags: Option<Vec<str>>")
+    assert src.contains("pub address: UsersCreateInputAddress")
+    assert src.contains("pub struct UsersCreateInputAddress {")
+    assert src.contains("pub zip: Option<str>")
+    assert src.contains("pub score: Option<f64>")
+    assert src.contains("pub friends: Vec<UsersCreateOutputFriendsItem>")
+    assert src.contains("pub fn Client.users_create(c: Client, input: UsersCreateInput) -> Result<UsersCreateOutput, bloodstack_rpc.RpcError>")
+    assert src.contains("pub fn Client.ping(c: Client, input: bloodstack_rpc.Value) -> Result<str, bloodstack_rpc.RpcError>")
+    assert src.contains("bloodstack_rpc.v_text(\"users.create\")")
+}

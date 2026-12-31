@@ -1,0 +1,622 @@
+namespace bloodstack_rpc
+
+// Client stub generation. Both generators read the same registry the
+// server dispatches from, so a stub cannot drift from the procedures it
+// calls: regenerate after changing a schema and the types follow.
+//
+// The JavaScript stub is an ES module with JSDoc types and a fetch-based
+// client; it throws an `RpcError` carrying the envelope's code, message,
+// and details. The Blood stub is typed structs plus conversions and a
+// `Client` over a caller-supplied transport function, so it works over
+// HTTP, a socket, or an in-process call to `Registry.handle`. The Blood
+// stub checks the shape of responses (and enum membership); range and
+// length constraints are enforced by the server.
+
+// ---------- name shaping ----------
+
+fn name_parts(name: str) -> Vec<str> {
+    let parts = Vec.new<str>()
+    let current = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == 46 || b == 95 || b == 45 {
+            if current.len() > 0 {
+                parts.push(current.clone())
+                current = ""
+            }
+        } else {
+            current.push(name[i..i + 1])
+        }
+    }
+    if current.len() > 0 {
+        parts.push(current)
+    }
+    if parts.len() == 0 {
+        parts.push("proc")
+    }
+    parts
+}
+
+fn upper_first(s: str) -> str {
+    if s.len() == 0 {
+        return ""
+    }
+    let b = s.byte(0)
+    if b >= 97 && b <= 122 {
+        let head = std.bytes.Bytes.new()
+        head.push_byte(b - 32)
+        let out = head.to_str() ?? ""
+        out.push(s[1..s.len()])
+        out
+    } else {
+        s.clone()
+    }
+}
+
+fn lower_first(s: str) -> str {
+    if s.len() == 0 {
+        return ""
+    }
+    let b = s.byte(0)
+    if b >= 65 && b <= 90 {
+        let head = std.bytes.Bytes.new()
+        head.push_byte(b + 32)
+        let out = head.to_str() ?? ""
+        out.push(s[1..s.len()])
+        out
+    } else {
+        s.clone()
+    }
+}
+
+/// "math.add_numbers" -> "MathAddNumbers"
+pub fn pascal_case(name: str) -> str {
+    let out = ""
+    for part in name_parts(name) {
+        out.push(upper_first(part))
+    }
+    out
+}
+
+/// "math.add_numbers" -> "mathAddNumbers"
+pub fn camel_case(name: str) -> str {
+    lower_first(pascal_case(name))
+}
+
+/// "math.addNumbers" -> "math_add_numbers" (separators and camel humps
+/// become `_`).
+pub fn snake_case(name: str) -> str {
+    let out = ""
+    let parts = name_parts(name)
+    for i in 0..parts.len() {
+        if i > 0 {
+            out.push("_")
+        }
+        let part = parts[i]
+        for j in 0..part.len() {
+            let b = part.byte(j)
+            if b >= 65 && b <= 90 {
+                if j > 0 {
+                    let prev = part.byte(j - 1)
+                    if (prev >= 97 && prev <= 122) || (prev >= 48 && prev <= 57) {
+                        out.push("_")
+                    }
+                }
+                let head = std.bytes.Bytes.new()
+                head.push_byte(b + 32)
+                out.push(head.to_str() ?? "")
+            } else {
+                out.push(part[j..j + 1])
+            }
+        }
+    }
+    out
+}
+
+/// A field name made safe as a Blood identifier.
+fn blood_field_name(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 95
+        if ok {
+            out.push(name[i..i + 1])
+        } else {
+            out.push("_")
+        }
+    }
+    if out.len() == 0 {
+        return "field"
+    }
+    let first = out.byte(0)
+    if first >= 48 && first <= 57 {
+        let prefixed = "f_"
+        prefixed.push(out)
+        return prefixed
+    }
+    let reserved = ["type", "match", "fn", "let", "struct", "enum", "pub",
+        "priv", "namespace", "test", "loop", "for", "in", "if", "else",
+        "return", "break", "continue", "move", "mut", "needs", "fails",
+        "fail", "try", "catch", "provide", "is", "where", "trait", "impl"]
+    for word in reserved {
+        if word == out {
+            out.push("_")
+        }
+    }
+    out
+}
+
+fn quoted(s: str) -> str {
+    encode(v_text(s))
+}
+
+// ---------- JavaScript stub ----------
+
+fn js_type(schema: Schema) -> str {
+    match schema {
+        .Any => "*",
+        .Bool => "boolean",
+        .Int { .. } => "number",
+        .Float { .. } => "number",
+        .Text { .. } => "string",
+        .Enum(values) => {
+            if values.len() == 0 {
+                "string"
+            } else {
+                let out = ""
+                for i in 0..values.len() {
+                    if i > 0 {
+                        out.push("|")
+                    }
+                    out.push(quoted(values[i]))
+                }
+                out
+            }
+        }
+        .List { items, .. } => "Array<${js_type(items.get())}>",
+        .Object { fields, .. } => {
+            if fields.len() == 0 {
+                "Object"
+            } else {
+                let out = "{"
+                for i in 0..fields.len() {
+                    if i > 0 {
+                        out.push(", ")
+                    }
+                    let f = fields[i]
+                    out.push(f.name)
+                    if !f.required {
+                        out.push("?")
+                    }
+                    out.push(": ")
+                    out.push(js_type(f.schema))
+                }
+                out.push("}")
+                out
+            }
+        }
+        .Optional(inner) => "(${js_type(inner.get())}|undefined)",
+        .Nullable(inner) => "(${js_type(inner.get())}|null)",
+    }
+}
+
+/// Generate a JavaScript ES-module client for the registry, posting to
+/// "/rpc" by default.
+pub fn gen_js_client(r: Registry) -> str {
+    gen_js_client_at(r, "/rpc")
+}
+
+/// Generate a JavaScript ES-module client posting to `url` by default;
+/// callers may still override it per client.
+pub fn gen_js_client_at(r: Registry, url: str) -> str {
+    let out = ""
+    out.push("// Generated by bloodstack-rpc. Do not edit by hand;\n")
+    out.push("// regenerate from the server registry after changing a schema.\n\n")
+    out.push("export class RpcError extends Error {\n")
+    out.push("  constructor(code, message, details) {\n")
+    out.push("    super(message);\n")
+    out.push("    this.name = \"RpcError\";\n")
+    out.push("    this.code = code;\n")
+    out.push("    this.details = details || [];\n")
+    out.push("  }\n")
+    out.push("}\n\n")
+    for name in r.order {
+        let proc = r.procs.get_cloned(name)
+        if proc is .Some(p) {
+            let base = pascal_case(p.name)
+            out.push("/** @typedef {${js_type(p.input)}} ${base}Input */\n")
+            out.push("/** @typedef {${js_type(p.output)}} ${base}Output */\n")
+        }
+    }
+    out.push("\n/**\n")
+    out.push(" * @param {{url?: string, fetch?: Function, headers?: Object}} [options]\n")
+    out.push(" */\n")
+    out.push("export function createClient(options) {\n")
+    out.push("  const opts = options || {};\n")
+    out.push("  const url = opts.url || ${quoted(url)};\n")
+    out.push("  const fetchImpl = opts.fetch || globalThis.fetch;\n")
+    out.push("  const headers = opts.headers || {};\n")
+    out.push("  async function call(method, params) {\n")
+    out.push("    const response = await fetchImpl(url, {\n")
+    out.push("      method: \"POST\",\n")
+    out.push("      headers: Object.assign({ \"content-type\": \"application/json\" }, headers),\n")
+    out.push("      body: JSON.stringify({ method: method, params: params === undefined ? null : params }),\n")
+    out.push("    });\n")
+    out.push("    const envelope = await response.json();\n")
+    out.push("    if (envelope.ok) {\n")
+    out.push("      return envelope.result;\n")
+    out.push("    }\n")
+    out.push("    const error = envelope.error || {};\n")
+    out.push("    throw new RpcError(error.code || \"handler_error\", error.message || \"rpc call failed\", error.details);\n")
+    out.push("  }\n")
+    out.push("  return {\n")
+    for name in r.order {
+        let proc = r.procs.get_cloned(name)
+        if proc is .Some(p) {
+            let base = pascal_case(p.name)
+            if p.description.len() > 0 {
+                out.push("    // ${p.description}\n")
+            }
+            out.push("    /** @param {${base}Input} params @returns {Promise<${base}Output>} */\n")
+            out.push("    ${camel_case(p.name)}: (params) => call(${quoted(p.name)}, params),\n")
+        }
+    }
+    out.push("  };\n")
+    out.push("}\n")
+    out
+}
+
+// ---------- Blood stub ----------
+
+struct Gen {
+    chunks: Vec<str>
+    emitted: Map<str, bool>
+}
+
+/// The Blood type for a schema; `hint` names any struct it needs.
+fn blood_type(mut g: Gen, schema: Schema, hint: str) -> str {
+    match schema {
+        .Any => "bloodstack_rpc.Value",
+        .Bool => "bool",
+        .Int { .. } => "i64",
+        .Float { .. } => "f64",
+        .Text { .. } => "str",
+        .Enum(_) => "str",
+        .List { items, .. } => "Vec<${blood_type(mut g, items.get(), "${hint}Item")}>",
+        .Object { fields, .. } => {
+            emit_struct(mut g, fields, hint)
+            hint.clone()
+        }
+        .Optional(inner) => "Option<${blood_type(mut g, inner.get(), hint)}>",
+        .Nullable(inner) => "Option<${blood_type(mut g, inner.get(), hint)}>",
+    }
+}
+
+fn emit_struct(mut g: Gen, fields: Vec<Field>, hint: str) {
+    if g.emitted.contains("struct:${hint}") {
+        return
+    }
+    g.emitted.insert("struct:${hint}", true)
+    let out = "pub struct ${hint} {\n"
+    if fields.len() == 0 {
+        out.push("    pub unit: bool\n")
+    }
+    for f in fields {
+        let field_hint = "${hint}${pascal_case(f.name)}"
+        let ty = blood_type(mut g, f.schema, field_hint)
+        out.push("    pub ${blood_field_name(f.name)}: ${ty}\n")
+    }
+    out.push("}\n")
+    g.chunks.push(out)
+}
+
+/// An expression converting `expr` (of the schema's Blood type) to a Value.
+fn to_value_expr(mut g: Gen, schema: Schema, expr: str, hint: str) -> str {
+    match schema {
+        .Any => "${expr}.clone()",
+        .Bool => "bloodstack_rpc.v_bool(${expr})",
+        .Int { .. } => "bloodstack_rpc.v_int(${expr})",
+        .Float { .. } => "bloodstack_rpc.v_float(${expr})",
+        .Text { .. } => "bloodstack_rpc.v_text(${expr})",
+        .Enum(_) => "bloodstack_rpc.v_text(${expr})",
+        _ => {
+            emit_to_value(mut g, schema, hint)
+            "${snake_case(hint)}_to_value(${expr})"
+        }
+    }
+}
+
+/// An expression converting `expr` (a Value) to Result<type, RpcError>.
+fn from_value_expr(mut g: Gen, schema: Schema, expr: str, hint: str) -> str {
+    match schema {
+        .Any => ".Ok(${expr}.clone())",
+        .Bool => "prim_from_bool(${expr})",
+        .Int { .. } => "prim_from_int(${expr})",
+        .Float { .. } => "prim_from_float(${expr})",
+        .Text { .. } => "prim_from_text(${expr})",
+        _ => {
+            emit_from_value(mut g, schema, hint)
+            "${snake_case(hint)}_from_value(${expr})"
+        }
+    }
+}
+
+fn emit_to_value(mut g: Gen, schema: Schema, hint: str) {
+    let key = "to:${hint}"
+    if g.emitted.contains(key) {
+        return
+    }
+    g.emitted.insert(key.clone(), true)
+    let ty = blood_type(mut g, schema, hint)
+    let fn_name = "${snake_case(hint)}_to_value"
+    let out = "fn ${fn_name}(v: ${ty}) -> bloodstack_rpc.Value {\n"
+    match schema {
+        .List { items, .. } => {
+            let item_expr = to_value_expr(mut g, items.get(), "item", "${hint}Item")
+            out.push("    let list = Vec.new<bloodstack_rpc.Value>()\n")
+            out.push("    for item in v {\n")
+            out.push("        list.push(${item_expr})\n")
+            out.push("    }\n")
+            out.push("    bloodstack_rpc.v_list(list)\n")
+        }
+        .Object { fields, .. } => {
+            out.push("    let obj = bloodstack_rpc.v_obj()\n")
+            for f in fields {
+                let field_hint = "${hint}${pascal_case(f.name)}"
+                let access = "v.${blood_field_name(f.name)}"
+                match f.schema {
+                    .Optional(inner) => {
+                        let inner_expr = to_value_expr(mut g, inner.get(), "inner", field_hint)
+                        out.push("    if ${access} is .Some(inner) {\n")
+                        out.push("        obj.set(${quoted(f.name)}, ${inner_expr})\n")
+                        out.push("    }\n")
+                    }
+                    _ => {
+                        let expr = to_value_expr(mut g, f.schema, access, field_hint)
+                        out.push("    obj.set(${quoted(f.name)}, ${expr})\n")
+                    }
+                }
+            }
+            out.push("    obj\n")
+        }
+        .Optional(inner) => {
+            let inner_expr = to_value_expr(mut g, inner.get(), "inner", hint)
+            out.push("    match v {\n")
+            out.push("        .Some(inner) => ${inner_expr},\n")
+            out.push("        .None => bloodstack_rpc.v_null(),\n")
+            out.push("    }\n")
+        }
+        .Nullable(inner) => {
+            let inner_expr = to_value_expr(mut g, inner.get(), "inner", hint)
+            out.push("    match v {\n")
+            out.push("        .Some(inner) => ${inner_expr},\n")
+            out.push("        .None => bloodstack_rpc.v_null(),\n")
+            out.push("    }\n")
+        }
+        _ => {
+            let expr = to_value_expr(mut g, schema, "v", hint)
+            out.push("    ${expr}\n")
+        }
+    }
+    out.push("}\n")
+    g.chunks.push(out)
+}
+
+fn emit_from_value(mut g: Gen, schema: Schema, hint: str) {
+    let key = "from:${hint}"
+    if g.emitted.contains(key) {
+        return
+    }
+    g.emitted.insert(key.clone(), true)
+    let ty = blood_type(mut g, schema, hint)
+    let fn_name = "${snake_case(hint)}_from_value"
+    let out = "fn ${fn_name}(v: bloodstack_rpc.Value) -> Result<${ty}, bloodstack_rpc.RpcError> {\n"
+    match schema {
+        .Enum(values) => {
+            out.push("    let text = match prim_from_text(v) {\n")
+            out.push("        .Ok(t) => t,\n")
+            out.push("        .Err(e) => return .Err(e),\n")
+            out.push("    }\n")
+            out.push("    let allowed = Vec.new<str>()\n")
+            for value in values {
+                out.push("    allowed.push(${quoted(value)})\n")
+            }
+            out.push("    if allowed.contains(text) {\n")
+            out.push("        .Ok(text)\n")
+            out.push("    } else {\n")
+            out.push("        .Err(bloodstack_rpc.err_handler(\"value is not one of the allowed enum values\"))\n")
+            out.push("    }\n")
+        }
+        .List { items, .. } => {
+            let item_ty = blood_type(mut g, items.get(), "${hint}Item")
+            let item_expr = from_value_expr(mut g, items.get(), "item", "${hint}Item")
+            out.push("    let items = v.as_list()\n")
+            out.push("    if items is .None {\n")
+            out.push("        return .Err(bloodstack_rpc.err_handler(\"expected a list in the response\"))\n")
+            out.push("    }\n")
+            out.push("    let list = Vec.new<${item_ty}>()\n")
+            out.push("    for item in items ?? Vec.new<bloodstack_rpc.Value>() {\n")
+            out.push("        match ${item_expr} {\n")
+            out.push("            .Ok(x) => list.push(x),\n")
+            out.push("            .Err(e) => return .Err(e),\n")
+            out.push("        }\n")
+            out.push("    }\n")
+            out.push("    .Ok(list)\n")
+        }
+        .Object { fields, .. } => {
+            out.push("    if v.as_object() is .None {\n")
+            out.push("        return .Err(bloodstack_rpc.err_handler(\"expected an object in the response\"))\n")
+            out.push("    }\n")
+            for f in fields {
+                let field_hint = "${hint}${pascal_case(f.name)}"
+                let var = "f_${blood_field_name(f.name)}"
+                match f.schema {
+                    .Optional(inner) => {
+                        let inner_expr = from_value_expr(mut g, inner.get(), "fv", field_hint)
+                        out.push("    let ${var} = match v.get(${quoted(f.name)}) {\n")
+                        out.push("        .None => .None,\n")
+                        out.push("        .Some(fv) => if fv.is_null() {\n")
+                        out.push("            .None\n")
+                        out.push("        } else {\n")
+                        out.push("            match ${inner_expr} {\n")
+                        out.push("                .Ok(x) => .Some(x),\n")
+                        out.push("                .Err(e) => return .Err(e),\n")
+                        out.push("            }\n")
+                        out.push("        },\n")
+                        out.push("    }\n")
+                    }
+                    _ => {
+                        let expr = from_value_expr(mut g, f.schema, "fv", field_hint)
+                        out.push("    let ${var} = match v.get(${quoted(f.name)}) {\n")
+                        out.push("        .None => return .Err(bloodstack_rpc.err_handler(\"field '${f.name}' is absent in the response\")),\n")
+                        out.push("        .Some(fv) => match ${expr} {\n")
+                        out.push("            .Ok(x) => x,\n")
+                        out.push("            .Err(e) => return .Err(e),\n")
+                        out.push("        },\n")
+                        out.push("    }\n")
+                    }
+                }
+            }
+            out.push("    .Ok(${hint} {\n")
+            if fields.len() == 0 {
+                out.push("        unit: true,\n")
+            }
+            for f in fields {
+                out.push("        ${blood_field_name(f.name)}: f_${blood_field_name(f.name)},\n")
+            }
+            out.push("    })\n")
+        }
+        .Optional(inner) => {
+            let inner_expr = from_value_expr(mut g, inner.get(), "v", hint)
+            out.push("    if v.is_null() {\n")
+            out.push("        .Ok(.None)\n")
+            out.push("    } else {\n")
+            out.push("        match ${inner_expr} {\n")
+            out.push("            .Ok(x) => .Ok(.Some(x)),\n")
+            out.push("            .Err(e) => .Err(e),\n")
+            out.push("        }\n")
+            out.push("    }\n")
+        }
+        .Nullable(inner) => {
+            let inner_expr = from_value_expr(mut g, inner.get(), "v", hint)
+            out.push("    if v.is_null() {\n")
+            out.push("        .Ok(.None)\n")
+            out.push("    } else {\n")
+            out.push("        match ${inner_expr} {\n")
+            out.push("            .Ok(x) => .Ok(.Some(x)),\n")
+            out.push("            .Err(e) => .Err(e),\n")
+            out.push("        }\n")
+            out.push("    }\n")
+        }
+        _ => {
+            let expr = from_value_expr(mut g, schema, "v", hint)
+            out.push("    ${expr}\n")
+        }
+    }
+    out.push("}\n")
+    g.chunks.push(out)
+}
+
+fn blood_prelude(namespace_name: str) -> str {
+    let out = "// Generated by bloodstack-rpc. Do not edit by hand;\n"
+    out.push("// regenerate from the server registry after changing a schema.\n")
+    out.push("// The package using this file needs a dep on bloodstack_rpc.\n\n")
+    out.push("namespace ${namespace_name}\n\n")
+    out.push("/// The transport sends one request document and returns the\n")
+    out.push("/// envelope document: `fn(str) -> Result<str, str>`.\n")
+    out.push("pub struct Client {\n")
+    out.push("    pub transport: fn(str) -> Result<str, str>\n")
+    out.push("}\n\n")
+    out.push("pub fn Client.new(transport: fn(str) -> Result<str, str>) -> Client {\n")
+    out.push("    Client { transport: transport }\n")
+    out.push("}\n\n")
+    out.push("fn prim_from_bool(v: bloodstack_rpc.Value) -> Result<bool, bloodstack_rpc.RpcError> {\n")
+    out.push("    match v.as_bool() {\n")
+    out.push("        .Some(b) => .Ok(b),\n")
+    out.push("        .None => .Err(bloodstack_rpc.err_handler(\"expected a bool in the response\")),\n")
+    out.push("    }\n")
+    out.push("}\n\n")
+    out.push("fn prim_from_int(v: bloodstack_rpc.Value) -> Result<i64, bloodstack_rpc.RpcError> {\n")
+    out.push("    match v.as_int() {\n")
+    out.push("        .Some(n) => .Ok(n),\n")
+    out.push("        .None => .Err(bloodstack_rpc.err_handler(\"expected an int in the response\")),\n")
+    out.push("    }\n")
+    out.push("}\n\n")
+    out.push("fn prim_from_float(v: bloodstack_rpc.Value) -> Result<f64, bloodstack_rpc.RpcError> {\n")
+    out.push("    match v.as_float() {\n")
+    out.push("        .Some(x) => .Ok(x),\n")
+    out.push("        .None => .Err(bloodstack_rpc.err_handler(\"expected a float in the response\")),\n")
+    out.push("    }\n")
+    out.push("}\n\n")
+    out.push("fn prim_from_text(v: bloodstack_rpc.Value) -> Result<str, bloodstack_rpc.RpcError> {\n")
+    out.push("    match v.as_text() {\n")
+    out.push("        .Some(s) => .Ok(s),\n")
+    out.push("        .None => .Err(bloodstack_rpc.err_handler(\"expected text in the response\")),\n")
+    out.push("    }\n")
+    out.push("}\n\n")
+    out.push("fn envelope_result(env: bloodstack_rpc.Value) -> Result<bloodstack_rpc.Value, bloodstack_rpc.RpcError> {\n")
+    out.push("    if (env.get(\"ok\") ?? bloodstack_rpc.v_bool(false)).as_bool() ?? false {\n")
+    out.push("        .Ok(env.get(\"result\") ?? bloodstack_rpc.v_null())\n")
+    out.push("    } else {\n")
+    out.push("        let error = env.get(\"error\") ?? bloodstack_rpc.v_obj()\n")
+    out.push("        let code = (error.get(\"code\") ?? bloodstack_rpc.v_text(\"handler_error\")).as_text() ?? \"handler_error\"\n")
+    out.push("        let message = (error.get(\"message\") ?? bloodstack_rpc.v_text(\"rpc call failed\")).as_text() ?? \"rpc call failed\"\n")
+    out.push("        let details = Vec.new<str>()\n")
+    out.push("        for item in (error.get(\"details\") ?? bloodstack_rpc.v_list(Vec.new<bloodstack_rpc.Value>())).as_list() ?? Vec.new<bloodstack_rpc.Value>() {\n")
+    out.push("            details.push(item.as_text() ?? \"\")\n")
+    out.push("        }\n")
+    out.push("        .Err(bloodstack_rpc.rpc_error_details(code, message, details))\n")
+    out.push("    }\n")
+    out.push("}\n\n")
+    out
+}
+
+/// Generate a typed Blood client for the registry in `namespace_name`.
+pub fn gen_blood_client(r: Registry, namespace_name: str) -> str {
+    let g = Gen { chunks: Vec.new<str>(), emitted: Map.new<str, bool>() }
+    let methods = Vec.new<str>()
+    for name in r.order {
+        let proc = r.procs.get_cloned(name)
+        if proc is .Some(p) {
+            let base = pascal_case(p.name)
+            let input_hint = "${base}Input"
+            let output_hint = "${base}Output"
+            let input_ty = blood_type(mut g, p.input, input_hint)
+            let output_ty = blood_type(mut g, p.output, output_hint)
+            emit_to_value(mut g, p.input, input_hint)
+            emit_from_value(mut g, p.output, output_hint)
+            let out = ""
+            if p.description.len() > 0 {
+                out.push("/// ${p.description}\n")
+            }
+            out.push("pub fn Client.${snake_case(p.name)}(c: Client, input: ${input_ty}) -> Result<${output_ty}, bloodstack_rpc.RpcError> {\n")
+            out.push("    let request = bloodstack_rpc.v_obj()\n")
+            out.push("    request.set(\"method\", bloodstack_rpc.v_text(${quoted(p.name)}))\n")
+            out.push("    request.set(\"params\", ${snake_case(input_hint)}_to_value(input))\n")
+            out.push("    let transport = c.transport\n")
+            out.push("    match transport(bloodstack_rpc.encode(request)) {\n")
+            out.push("        .Err(msg) => .Err(bloodstack_rpc.rpc_error(\"transport_error\", msg.clone())),\n")
+            out.push("        .Ok(text) => match bloodstack_rpc.decode(text) {\n")
+            out.push("            .Err(msg) => .Err(bloodstack_rpc.err_bad_request(msg.clone())),\n")
+            out.push("            .Ok(env) => match envelope_result(env) {\n")
+            out.push("                .Ok(result) => ${snake_case(output_hint)}_from_value(result),\n")
+            out.push("                .Err(e) => .Err(e),\n")
+            out.push("            },\n")
+            out.push("        },\n")
+            out.push("    }\n")
+            out.push("}\n")
+            methods.push(out)
+        }
+    }
+    let result = blood_prelude(namespace_name)
+    for chunk in g.chunks {
+        result.push(chunk)
+        result.push("\n")
+    }
+    for method in methods {
+        result.push(method)
+        result.push("\n")
+    }
+    result
+}

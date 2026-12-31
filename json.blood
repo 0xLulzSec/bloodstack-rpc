@@ -1,0 +1,492 @@
+namespace bloodstack_rpc
+
+// A JSON codec for `Value`, written from scratch in pure Blood.
+//
+// Decoding follows RFC 8259: objects, arrays, strings with every escape
+// (including \uXXXX surrogate pairs), numbers, and the three literals.
+// A number with no fraction or exponent decodes as `Int` when it fits in
+// an i64 and as `Float` otherwise. Duplicate object keys keep the last
+// value. Nesting deeper than 128 levels is rejected, so hostile input
+// cannot exhaust the stack. Errors carry the byte offset of the problem.
+//
+// Encoding is compact (no spaces). Non-ASCII text passes through as
+// UTF-8. A non-finite float (NaN or an infinity) has no JSON spelling:
+// `encode` writes it as `null`, and `encode_checked` reports it instead.
+
+/// Decode JSON text into a `Value`.
+pub fn decode(text: str) -> Result<Value, str> {
+    let p = Parser { s: text.clone(), pos: 0 }
+    p.skip_ws()
+    let v = p.parse_value(0)
+    match v {
+        .Err(e) => .Err(e),
+        .Ok(value) => {
+            p.skip_ws()
+            if p.pos < p.s.len() {
+                .Err("parse error at byte ${p.pos}: trailing content after the value")
+            } else {
+                .Ok(value)
+            }
+        }
+    }
+}
+
+/// Encode a `Value` as compact JSON. Non-finite floats become `null`.
+pub fn encode(v: Value) -> str {
+    let out = std.bytes.Bytes.new()
+    write_value(mut out, v, false)
+    out.to_str() ?? ""
+}
+
+/// Encode a `Value` as compact JSON, rejecting non-finite floats.
+pub fn encode_checked(v: Value) -> Result<str, str> {
+    if has_non_finite(v) {
+        return .Err("cannot encode a non-finite float as JSON")
+    }
+    .Ok(encode(v))
+}
+
+fn has_non_finite(v: Value) -> bool {
+    match v {
+        .Float(x) => x != x || x > 1.7976931348623157e308 || x < -1.7976931348623157e308,
+        .List(items) => {
+            for item in items {
+                if has_non_finite(item) { return true }
+            }
+            false
+        }
+        .Object(fields) => {
+            for k in fields.keys_view() {
+                if has_non_finite(fields.get_cloned(k) ?? .Null) { return true }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn write_value(mut out: std.bytes.Bytes, v: Value, pretty: bool) {
+    write_value_indented(mut out, v, pretty, 0)
+}
+
+/// Encode with two-space indentation, for logs and debugging.
+pub fn encode_pretty(v: Value) -> str {
+    let out = std.bytes.Bytes.new()
+    write_value(mut out, v, true)
+    out.to_str() ?? ""
+}
+
+fn write_indent(mut out: std.bytes.Bytes, depth: u64) {
+    for _ in 0..depth {
+        out.push_str("  ")
+    }
+}
+
+fn write_value_indented(mut out: std.bytes.Bytes, v: Value, pretty: bool, depth: u64) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .Int(n) => out.push_i64(n),
+        .Float(x) => {
+            if x != x || x > 1.7976931348623157e308 || x < -1.7976931348623157e308 {
+                out.push_str("null")
+            } else {
+                out.push_str("${x}")
+            }
+        }
+        .Text(s) => write_string(mut out, s),
+        .List(items) => {
+            out.push_str("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(",") }
+                if pretty {
+                    out.push_str("\n")
+                    write_indent(mut out, depth + 1)
+                }
+                write_value_indented(mut out, items[i], pretty, depth + 1)
+            }
+            if pretty && items.len() > 0 {
+                out.push_str("\n")
+                write_indent(mut out, depth)
+            }
+            out.push_str("]")
+        }
+        .Object(fields) => {
+            out.push_str("{")
+            let keys = fields.keys_view()
+            for i in 0..keys.len() {
+                if i > 0 { out.push_str(",") }
+                if pretty {
+                    out.push_str("\n")
+                    write_indent(mut out, depth + 1)
+                }
+                write_string(mut out, keys[i])
+                out.push_str(if pretty { ": " } else { ":" })
+                write_value_indented(mut out, fields.get_cloned(keys[i]) ?? .Null, pretty, depth + 1)
+            }
+            if pretty && keys.len() > 0 {
+                out.push_str("\n")
+                write_indent(mut out, depth)
+            }
+            out.push_str("}")
+        }
+    }
+}
+
+fn write_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_str("\"")
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else if b == 8 {
+            out.push_str("\\b")
+        } else if b == 12 {
+            out.push_str("\\f")
+        } else if b < 32 {
+            out.push_str("\\u00")
+            out.push_str(hex_digit(b / 16))
+            out.push_str(hex_digit(b % 16))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_str("\"")
+}
+
+fn hex_digit(n: u8) -> str {
+    match n {
+        0 => "0", 1 => "1", 2 => "2", 3 => "3",
+        4 => "4", 5 => "5", 6 => "6", 7 => "7",
+        8 => "8", 9 => "9", 10 => "a", 11 => "b",
+        12 => "c", 13 => "d", 14 => "e", _ => "f",
+    }
+}
+
+// ---------- decoder ----------
+
+struct Parser {
+    s: str
+    pos: u64
+}
+
+fn Parser.err(p: Parser, what: str) -> str {
+    "parse error at byte ${p.pos}: ${what}"
+}
+
+fn Parser.peek(p: Parser) -> u8 {
+    if p.pos < p.s.len() { p.s.byte(p.pos) } else { 0 }
+}
+
+fn Parser.skip_ws(mut p: Parser) {
+    loop {
+        if p.pos >= p.s.len() { break }
+        let b = p.s.byte(p.pos)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            p.pos = p.pos + 1
+        } else {
+            break
+        }
+    }
+}
+
+fn Parser.parse_value(mut p: Parser, depth: u64) -> Result<Value, str> {
+    if depth > 128 {
+        return .Err(p.err("nesting deeper than 128 levels"))
+    }
+    if p.pos >= p.s.len() {
+        return .Err(p.err("expected a value, found the end of the input"))
+    }
+    let b = p.s.byte(p.pos)
+    if b == 123 {
+        p.parse_object(depth)
+    } else if b == 91 {
+        p.parse_array(depth)
+    } else if b == 34 {
+        match p.parse_string() {
+            .Ok(s) => .Ok(.Text(s)),
+            .Err(e) => .Err(e),
+        }
+    } else if b == 116 {
+        p.parse_literal("true", .Bool(true))
+    } else if b == 102 {
+        p.parse_literal("false", .Bool(false))
+    } else if b == 110 {
+        p.parse_literal("null", .Null)
+    } else if b == 45 || (b >= 48 && b <= 57) {
+        p.parse_number()
+    } else {
+        .Err(p.err("expected a value"))
+    }
+}
+
+fn Parser.parse_literal(mut p: Parser, word: str, value: Value) -> Result<Value, str> {
+    let end = p.pos + word.len()
+    if end > p.s.len() || p.s[p.pos..end] != word {
+        return .Err(p.err("expected ${word}"))
+    }
+    p.pos = end
+    .Ok(value.clone())
+}
+
+fn Parser.parse_object(mut p: Parser, depth: u64) -> Result<Value, str> {
+    p.pos = p.pos + 1
+    let fields = Map.new<str, Value>()
+    p.skip_ws()
+    if p.peek() == 125 {
+        p.pos = p.pos + 1
+        return .Ok(.Object(fields))
+    }
+    loop {
+        p.skip_ws()
+        if p.peek() != 34 {
+            return .Err(p.err("expected an object key string"))
+        }
+        let key = match p.parse_string() {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        p.skip_ws()
+        if p.peek() != 58 {
+            return .Err(p.err("expected ':' after the object key"))
+        }
+        p.pos = p.pos + 1
+        p.skip_ws()
+        let value = match p.parse_value(depth + 1) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        fields.insert(key, value)
+        p.skip_ws()
+        let b = p.peek()
+        if b == 44 {
+            p.pos = p.pos + 1
+        } else if b == 125 {
+            p.pos = p.pos + 1
+            break
+        } else {
+            return .Err(p.err("expected ',' or '}' in the object"))
+        }
+    }
+    .Ok(.Object(fields))
+}
+
+fn Parser.parse_array(mut p: Parser, depth: u64) -> Result<Value, str> {
+    p.pos = p.pos + 1
+    let items = Vec.new<Value>()
+    p.skip_ws()
+    if p.peek() == 93 {
+        p.pos = p.pos + 1
+        return .Ok(.List(items))
+    }
+    loop {
+        p.skip_ws()
+        let value = match p.parse_value(depth + 1) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        items.push(value)
+        p.skip_ws()
+        let b = p.peek()
+        if b == 44 {
+            p.pos = p.pos + 1
+        } else if b == 93 {
+            p.pos = p.pos + 1
+            break
+        } else {
+            return .Err(p.err("expected ',' or ']' in the array"))
+        }
+    }
+    .Ok(.List(items))
+}
+
+fn Parser.parse_string(mut p: Parser) -> Result<str, str> {
+    p.pos = p.pos + 1
+    let out = std.bytes.Bytes.new()
+    loop {
+        if p.pos >= p.s.len() {
+            return .Err(p.err("unterminated string"))
+        }
+        let b = p.s.byte(p.pos)
+        if b == 34 {
+            p.pos = p.pos + 1
+            break
+        } else if b == 92 {
+            p.pos = p.pos + 1
+            if p.pos >= p.s.len() {
+                return .Err(p.err("unterminated escape in the string"))
+            }
+            let e = p.s.byte(p.pos)
+            p.pos = p.pos + 1
+            if e == 34 {
+                out.push_byte(34)
+            } else if e == 92 {
+                out.push_byte(92)
+            } else if e == 47 {
+                out.push_byte(47)
+            } else if e == 98 {
+                out.push_byte(8)
+            } else if e == 102 {
+                out.push_byte(12)
+            } else if e == 110 {
+                out.push_byte(10)
+            } else if e == 114 {
+                out.push_byte(13)
+            } else if e == 116 {
+                out.push_byte(9)
+            } else if e == 117 {
+                let cp = match p.parse_hex4() {
+                    .Ok(n) => n,
+                    .Err(msg) => return .Err(msg),
+                }
+                if cp >= 55296 && cp <= 56319 {
+                    // High surrogate: a low surrogate must follow.
+                    if p.pos + 1 < p.s.len() && p.s.byte(p.pos) == 92 && p.s.byte(p.pos + 1) == 117 {
+                        p.pos = p.pos + 2
+                        let low = match p.parse_hex4() {
+                            .Ok(n) => n,
+                            .Err(msg) => return .Err(msg),
+                        }
+                        if low < 56320 || low > 57343 {
+                            return .Err(p.err("expected a low surrogate after the high surrogate"))
+                        }
+                        push_utf8(mut out, 65536 + (cp - 55296) * 1024 + (low - 56320))
+                    } else {
+                        return .Err(p.err("a high surrogate must be followed by a low surrogate escape"))
+                    }
+                } else if cp >= 56320 && cp <= 57343 {
+                    return .Err(p.err("a low surrogate cannot stand alone"))
+                } else {
+                    push_utf8(mut out, cp)
+                }
+            } else {
+                return .Err(p.err("unknown escape in the string"))
+            }
+        } else if b < 32 {
+            return .Err(p.err("control character in the string must be escaped"))
+        } else {
+            out.push_byte(b)
+            p.pos = p.pos + 1
+        }
+    }
+    match try out.to_str() {
+        .Ok(s) => .Ok(s),
+        .Err(_) => .Err(p.err("the string is not valid UTF-8")),
+    }
+}
+
+fn Parser.parse_hex4(mut p: Parser) -> Result<u64, str> {
+    let n: u64 = 0
+    for _ in 0..4 {
+        if p.pos >= p.s.len() {
+            return .Err(p.err("expected four hex digits after \\u"))
+        }
+        let b = p.s.byte(p.pos)
+        let digit = if b >= 48 && b <= 57 {
+            (b - 48).to_u64()
+        } else if b >= 97 && b <= 102 {
+            (b - 97 + 10).to_u64()
+        } else if b >= 65 && b <= 70 {
+            (b - 65 + 10).to_u64()
+        } else {
+            return .Err(p.err("expected four hex digits after \\u"))
+        }
+        n = n * 16 + digit
+        p.pos = p.pos + 1
+    }
+    .Ok(n)
+}
+
+fn push_utf8(mut out: std.bytes.Bytes, cp: u64) {
+    if cp < 128 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        out.push_byte((192 + cp / 64).to_u8())
+        out.push_byte((128 + cp % 64).to_u8())
+    } else if cp < 65536 {
+        out.push_byte((224 + cp / 4096).to_u8())
+        out.push_byte((128 + (cp / 64) % 64).to_u8())
+        out.push_byte((128 + cp % 64).to_u8())
+    } else {
+        out.push_byte((240 + cp / 262144).to_u8())
+        out.push_byte((128 + (cp / 4096) % 64).to_u8())
+        out.push_byte((128 + (cp / 64) % 64).to_u8())
+        out.push_byte((128 + cp % 64).to_u8())
+    }
+}
+
+fn Parser.parse_number(mut p: Parser) -> Result<Value, str> {
+    let start = p.pos
+    if p.peek() == 45 {
+        p.pos = p.pos + 1
+    }
+    if p.pos >= p.s.len() || p.s.byte(p.pos) < 48 || p.s.byte(p.pos) > 57 {
+        return .Err(p.err("expected a digit in the number"))
+    }
+    if p.s.byte(p.pos) == 48 {
+        p.pos = p.pos + 1
+    } else {
+        loop {
+            if p.pos >= p.s.len() { break }
+            let b = p.s.byte(p.pos)
+            if b < 48 || b > 57 { break }
+            p.pos = p.pos + 1
+        }
+    }
+    let is_float = false
+    if p.peek() == 46 {
+        is_float = true
+        p.pos = p.pos + 1
+        if p.pos >= p.s.len() || p.s.byte(p.pos) < 48 || p.s.byte(p.pos) > 57 {
+            return .Err(p.err("expected a digit after the decimal point"))
+        }
+        loop {
+            if p.pos >= p.s.len() { break }
+            let b = p.s.byte(p.pos)
+            if b < 48 || b > 57 { break }
+            p.pos = p.pos + 1
+        }
+    }
+    let e = p.peek()
+    if e == 101 || e == 69 {
+        is_float = true
+        p.pos = p.pos + 1
+        let sign = p.peek()
+        if sign == 43 || sign == 45 {
+            p.pos = p.pos + 1
+        }
+        if p.pos >= p.s.len() || p.s.byte(p.pos) < 48 || p.s.byte(p.pos) > 57 {
+            return .Err(p.err("expected a digit in the exponent"))
+        }
+        loop {
+            if p.pos >= p.s.len() { break }
+            let b = p.s.byte(p.pos)
+            if b < 48 || b > 57 { break }
+            p.pos = p.pos + 1
+        }
+    }
+    let text = p.s[start..p.pos]
+    if is_float {
+        match try std.num.parse_f64(text) {
+            .Ok(x) => .Ok(.Float(x)),
+            .Err(_) => .Err(p.err("the number is out of range")),
+        }
+    } else {
+        let as_int: Option<i64> = try std.num.parse_i64(text)
+        match as_int {
+            .Some(n) => .Ok(.Int(n)),
+            .None => match try std.num.parse_f64(text) {
+                .Ok(x) => .Ok(.Float(x)),
+                .Err(_) => .Err(p.err("the number is out of range")),
+            },
+        }
+    }
+}

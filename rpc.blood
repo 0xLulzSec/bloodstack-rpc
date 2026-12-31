@@ -1,0 +1,418 @@
+namespace bloodstack_rpc
+
+// The registry and dispatcher.
+//
+// A procedure is a name, an input schema, an output schema, an auth
+// requirement, and a handler function. Handlers are plain functions
+// (`fn(Value, Ctx) -> Result<Value, RpcError>`); Blood stored function
+// values cannot capture, so shared state belongs in globals of the
+// application or is rebuilt per call.
+//
+// Every call answers with an envelope:
+//   success: {"ok":true,"result":<value>}
+//   failure: {"ok":false,"error":{"code":...,"message":...,"details":[...]}}
+// When the request carried an `id`, the envelope echoes it.
+//
+// Error codes produced by the dispatcher itself:
+//   bad_request     the request JSON or its shape was not usable
+//   not_found       no procedure with that name
+//   invalid_input   the input failed its schema (details list each path)
+//   invalid_output  the handler result failed its schema
+//   unauthorized    the procedure needs a signed-in caller
+//   forbidden       the caller lacks the required role, or the auth
+//                   hook denied the call
+// Handlers may return any code they like; `handler_error` is the
+// conventional one for an expected domain failure.
+
+// ---------- errors ----------
+
+pub struct RpcError {
+    code: str
+    message: str
+    details: Vec<str>
+}
+
+pub fn rpc_error(code: str, message: str) -> RpcError {
+    RpcError { code: code.clone(), message: message.clone(), details: Vec.new<str>() }
+}
+
+pub fn rpc_error_details(code: str, message: str, details: Vec<str>) -> RpcError {
+    RpcError { code: code.clone(), message: message.clone(), details: details.clone() }
+}
+
+pub fn err_bad_request(message: str) -> RpcError { rpc_error("bad_request", message) }
+pub fn err_not_found(message: str) -> RpcError { rpc_error("not_found", message) }
+pub fn err_unauthorized(message: str) -> RpcError { rpc_error("unauthorized", message) }
+pub fn err_forbidden(message: str) -> RpcError { rpc_error("forbidden", message) }
+pub fn err_handler(message: str) -> RpcError { rpc_error("handler_error", message) }
+
+pub fn RpcError.to_value(e: RpcError) -> Value {
+    let out = v_obj()
+    out.set("code", v_text(e.code))
+    out.set("message", v_text(e.message))
+    let list = Vec.new<Value>()
+    for d in e.details {
+        list.push(v_text(d))
+    }
+    out.set("details", v_list(list))
+    out
+}
+
+// ---------- caller context ----------
+
+/// Who is calling: a principal name (`.None` when anonymous), the roles
+/// granted to that principal, and free-form metadata (request id, locale,
+/// and the like) that handlers may read.
+pub struct Ctx {
+    principal: Option<str>
+    roles: Vec<str>
+    meta: Map<str, str>
+}
+
+pub fn Ctx.anonymous() -> Ctx {
+    Ctx { principal: .None, roles: Vec.new<str>(), meta: Map.new<str, str>() }
+}
+
+pub fn Ctx.user(principal: str, roles: Vec<str>) -> Ctx {
+    Ctx { principal: .Some(principal.clone()), roles: roles.clone(), meta: Map.new<str, str>() }
+}
+
+pub fn Ctx.is_authenticated(c: Ctx) -> bool { c.principal.is_some() }
+
+pub fn Ctx.has_role(c: Ctx, role: str) -> bool { c.roles.contains(role) }
+
+pub fn Ctx.with_meta(c: Ctx, key: str, value: str) -> Ctx {
+    let meta = c.meta.clone()
+    meta.insert(key.clone(), value.clone())
+    Ctx { principal: c.principal.clone(), roles: c.roles.clone(), meta: meta }
+}
+
+// ---------- procedures ----------
+
+/// The auth requirement of a procedure, checked by the dispatcher after
+/// the registry-wide auth hook (when one is installed).
+pub enum Auth {
+    Public
+    Authenticated
+    Role(str)
+}
+
+pub struct Procedure {
+    name: str
+    description: str
+    input: Schema
+    output: Schema
+    auth: Auth
+    handler: fn(Value, Ctx) -> Result<Value, RpcError>
+}
+
+/// Build a public procedure with no description.
+pub fn procedure(
+    name: str,
+    input: Schema,
+    output: Schema,
+    handler: fn(Value, Ctx) -> Result<Value, RpcError>,
+) -> Procedure {
+    Procedure {
+        name: name.clone(),
+        description: "",
+        input: input.clone(),
+        output: output.clone(),
+        auth: .Public,
+        handler: handler,
+    }
+}
+
+pub fn Procedure.describe(p: Procedure, description: str) -> Procedure {
+    let copy = p.clone()
+    copy.description = description.clone()
+    copy
+}
+
+pub fn Procedure.require_auth(p: Procedure) -> Procedure {
+    let copy = p.clone()
+    copy.auth = .Authenticated
+    copy
+}
+
+pub fn Procedure.require_role(p: Procedure, role: str) -> Procedure {
+    let copy = p.clone()
+    copy.auth = .Role(role.clone())
+    copy
+}
+
+// ---------- envelope ----------
+
+pub struct Envelope {
+    ok: bool
+    result: Value
+    error: Option<RpcError>
+    id: Option<Value>
+}
+
+pub fn envelope_ok(result: Value) -> Envelope {
+    Envelope { ok: true, result: result.clone(), error: .None, id: .None }
+}
+
+pub fn envelope_err(error: RpcError) -> Envelope {
+    Envelope { ok: false, result: .Null, error: .Some(error.clone()), id: .None }
+}
+
+pub fn Envelope.with_id(e: Envelope, id: Value) -> Envelope {
+    let copy = e.clone()
+    copy.id = .Some(id.clone())
+    copy
+}
+
+pub fn Envelope.to_value(e: Envelope) -> Value {
+    let out = v_obj()
+    out.set("ok", v_bool(e.ok))
+    if e.ok {
+        out.set("result", e.result)
+    } else {
+        let err = e.error ?? err_handler("unknown error")
+        out.set("error", err.to_value())
+    }
+    if e.id is .Some(id) {
+        out.set("id", id)
+    }
+    out
+}
+
+pub fn Envelope.to_json(e: Envelope) -> str {
+    encode(e.to_value())
+}
+
+// ---------- registry ----------
+
+/// A set of procedures plus an optional auth hook. The hook runs before
+/// every call with the procedure name and the caller context; returning
+/// an error denies the call with that error. Use it for rate limits,
+/// tenant checks, audit logging, or a global sign-in requirement.
+pub struct Registry {
+    procs: Map<str, Procedure>
+    order: Vec<str>
+    hook: Option<fn(str, Ctx) -> Result<(), RpcError>>
+}
+
+pub fn Registry.new() -> Registry {
+    Registry {
+        procs: Map.new<str, Procedure>(),
+        order: Vec.new<str>(),
+        hook: .None,
+    }
+}
+
+pub fn Registry.set_auth_hook(
+    mut r: Registry,
+    hook: fn(str, Ctx) -> Result<(), RpcError>,
+) {
+    r.hook = .Some(hook)
+}
+
+/// Register a procedure. Names must be non-empty, use only letters,
+/// digits, `_`, `-`, and `.`, and may not start or end with a dot.
+/// Registering the same name twice is an error, never a silent replace.
+pub fn Registry.register(mut r: Registry, proc: Procedure) -> Result<(), RpcError> {
+    if !valid_proc_name(proc.name) {
+        return .Err(err_bad_request("invalid procedure name: '${proc.name}'"))
+    }
+    if r.procs.contains(proc.name) {
+        return .Err(err_bad_request("procedure already registered: ${proc.name}"))
+    }
+    r.procs.insert(proc.name.clone(), proc.clone())
+    r.order.push(proc.name.clone())
+    .Ok(())
+}
+
+/// Convenience: register a public procedure in one call.
+pub fn Registry.add(
+    mut r: Registry,
+    name: str,
+    input: Schema,
+    output: Schema,
+    handler: fn(Value, Ctx) -> Result<Value, RpcError>,
+) -> Result<(), RpcError> {
+    r.register(procedure(name, input, output, handler))
+}
+
+pub fn valid_proc_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 128 {
+        return false
+    }
+    if name.byte(0) == 46 || name.byte(name.len() - 1) == 46 {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 95 || b == 45 || b == 46
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Registry.has(r: Registry, name: str) -> bool {
+    r.procs.contains(name)
+}
+
+/// Procedure names in registration order.
+pub fn Registry.names(r: Registry) -> Vec<str> {
+    r.order.clone()
+}
+
+pub fn Registry.count(r: Registry) -> u64 {
+    r.order.len()
+}
+
+/// Introspection: every procedure with its description, auth requirement,
+/// and input/output schemas as values.
+pub fn Registry.describe(r: Registry) -> Value {
+    let list = Vec.new<Value>()
+    for name in r.order {
+        let proc = r.procs.get_cloned(name)
+        if proc is .Some(p) {
+            let item = v_obj()
+            item.set("name", v_text(p.name))
+            item.set("description", v_text(p.description))
+            item.set("auth", auth_value(p.auth))
+            item.set("input", schema_value(p.input))
+            item.set("output", schema_value(p.output))
+            list.push(item)
+        }
+    }
+    let out = v_obj()
+    out.set("procedures", v_list(list))
+    out
+}
+
+fn auth_value(auth: Auth) -> Value {
+    match auth {
+        .Public => v_text("public"),
+        .Authenticated => v_text("authenticated"),
+        .Role(role) => {
+            let out = v_obj()
+            out.set("role", v_text(role))
+            out
+        }
+    }
+}
+
+// ---------- dispatch ----------
+
+/// Call a procedure with an already-decoded input value.
+pub fn Registry.call(r: Registry, name: str, input: Value, ctx: Ctx) -> Envelope {
+    let found = r.procs.get_cloned(name)
+    if found is .None {
+        return envelope_err(err_not_found("no such procedure: ${name}"))
+    }
+    let proc = found ?? procedure(name, s_any(), s_any(), unreachable_handler)
+    if r.hook is .Some(hook) {
+        match hook(name.clone(), ctx.clone()) {
+            .Ok(_) => {}
+            .Err(e) => return envelope_err(e),
+        }
+    }
+    match proc.auth {
+        .Public => {}
+        .Authenticated => {
+            if !ctx.is_authenticated() {
+                return envelope_err(err_unauthorized("procedure ${name} needs a signed-in caller"))
+            }
+        }
+        .Role(role) => {
+            if !ctx.is_authenticated() {
+                return envelope_err(err_unauthorized("procedure ${name} needs a signed-in caller"))
+            }
+            if !ctx.has_role(role) {
+                return envelope_err(err_forbidden("procedure ${name} needs the '${role}' role"))
+            }
+        }
+    }
+    match validate(proc.input, input) {
+        .Ok(_) => {}
+        .Err(problems) => {
+            return envelope_err(rpc_error_details(
+                "invalid_input",
+                "input for ${name} failed validation",
+                problems,
+            ))
+        }
+    }
+    let handler = proc.handler
+    match handler(input.clone(), ctx.clone()) {
+        .Err(e) => envelope_err(e),
+        .Ok(result) => match validate(proc.output, result) {
+            .Ok(_) => envelope_ok(result),
+            .Err(problems) => envelope_err(rpc_error_details(
+                "invalid_output",
+                "output of ${name} failed validation",
+                problems,
+            )),
+        },
+    }
+}
+
+fn unreachable_handler(_input: Value, _ctx: Ctx) -> Result<Value, RpcError> {
+    .Err(err_handler("unreachable"))
+}
+
+/// Call a procedure with JSON input text; answers envelope JSON text.
+pub fn Registry.call_json(r: Registry, name: str, input_json: str, ctx: Ctx) -> str {
+    match decode(input_json) {
+        .Err(msg) => envelope_err(err_bad_request(msg)).to_json(),
+        .Ok(input) => r.call(name, input, ctx).to_json(),
+    }
+}
+
+/// Handle one request document and answer envelope JSON text.
+///
+/// A request is an object: {"method":"math.add","params":{...},"id":1}.
+/// `params` defaults to null when absent; `id` is echoed when present.
+/// A top-level array is a batch: each element is handled in order and
+/// the answer is an array of envelopes. An empty batch is an error.
+pub fn Registry.handle(r: Registry, request_json: str, ctx: Ctx) -> str {
+    match decode(request_json) {
+        .Err(msg) => envelope_err(err_bad_request(msg)).to_json(),
+        .Ok(request) => encode(r.handle_value(request, ctx)),
+    }
+}
+
+fn Registry.handle_value(r: Registry, request: Value, ctx: Ctx) -> Value {
+    match request {
+        .List(items) => {
+            if items.len() == 0 {
+                return envelope_err(err_bad_request("a batch request must not be empty")).to_value()
+            }
+            let answers = Vec.new<Value>()
+            for item in items {
+                answers.push(r.handle_one(item, ctx))
+            }
+            v_list(answers)
+        }
+        _ => r.handle_one(request, ctx),
+    }
+}
+
+fn Registry.handle_one(r: Registry, request: Value, ctx: Ctx) -> Value {
+    let id = request.get("id")
+    let method = request.get("method")
+    if method is .None || (method ?? .Null).as_text() is .None {
+        let env = envelope_err(err_bad_request("a request needs a text 'method' field"))
+        return with_optional_id(env, id).to_value()
+    }
+    let name = (method ?? .Null).as_text() ?? ""
+    let params = request.get("params") ?? .Null
+    let env = r.call(name, params, ctx)
+    with_optional_id(env, id).to_value()
+}
+
+fn with_optional_id(env: Envelope, id: Option<Value>) -> Envelope {
+    if id is .Some(v) {
+        env.with_id(v)
+    } else {
+        env.clone()
+    }
+}
