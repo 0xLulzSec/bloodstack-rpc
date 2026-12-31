@@ -2393,3 +2393,178 @@ test "audit cross-site cookie get does not burn victim quota" {
         anon(), http_policy_bearer(), 1000,
     ).status == 200
 }
+
+// ---------- audit 2026-12-31: RPC-01..06 + Rumi P2 ----------
+
+test "rpc01 non-ascii method content-type and header do not panic" {
+    let r = http_registry()
+    let cookie = http_policy_cookie([])
+    let body = "{\"method\":\"transfer\",\"params\":1}"
+    // Non-ASCII content-type parameter: media type still matches.
+    assert r.handle_http(
+        http_request("POST", "application/json; x=é", body)
+            .with_header("x-bloodstack-rpc", "1"),
+        anon(), cookie, 1000,
+    ).status == 200
+    // Non-ASCII method is refused, not a panic.
+    assert r.handle_http(
+        http_request("PÖST", "application/json", body),
+        anon(), http_policy_bearer(), 1000,
+    ).status == 405
+    // Non-ASCII header name does not prove CSRF and does not panic.
+    assert r.handle_http(
+        post_json(body).with_header("X-Café-🌍", "1"),
+        anon(), cookie, 1000,
+    ).status == 403
+    // Positive edge: ASCII case folding still works.
+    assert ascii_lower("X-CSRF-Token") == "x-csrf-token"
+    assert ascii_lower("🌍ABC") == "🌍abc"
+}
+
+test "rpc02 long multibyte proc name rate key boundary and collision" {
+    let r = test_registry()
+    // 127 ASCII bytes + é: byte 128 splits the codepoint.
+    let crossing = ""
+    for _i in 0..127 { crossing.push("a") }
+    crossing.push("é")
+    crossing.push("tail-one")
+    let sibling = ""
+    for _i in 0..127 { sibling.push("a") }
+    sibling.push("é")
+    sibling.push("tail-two")
+    assert code_of(r.call(crossing, v_null(), anon())) == "not_found"
+    assert code_of(r.call(sibling, v_null(), anon())) == "not_found"
+    // Distinct long names sharing the truncated prefix get distinct
+    // per-procedure buckets (plus the shared total bucket).
+    assert r.buckets.len() >= 3
+    // Positive edge: an ordinary name still answers normally.
+    assert r.call("echo", v_int(1), anon()).ok
+}
+
+test "rpc03 s_int enforces js safe range and as_float fails closed" {
+    assert is_valid(s_int(), v_int(9007199254740991))
+    assert is_valid(s_int(), v_int(-9007199254740991))
+    assert !is_valid(s_int(), v_int(9007199254740993))
+    assert !is_valid(s_int(), v_int(-9007199254740993))
+    assert !is_valid(s_int_range(0, 9223372036854775807), v_int(9007199254740993))
+    assert schema_problem(s_int_range(-9007199254740991, 9007199254740991)) is .None
+    assert schema_problem(s_int_range(0, 9223372036854775807)) is .Some(_)
+    assert schema_problem(s_int_min(-9223372036854775807 - 1)) is .Some(_)
+    assert schema_problem(s_int64_range(0, 9223372036854775807)) is .None
+    // Rumi P2 float > 2^53: promotion must not round silently.
+    assert v_int(9007199254740991).as_float() is .Some(_)
+    assert v_int(9007199254740993).as_float() is .None
+    assert v_int(-9007199254740993).as_float() is .None
+    assert is_valid(s_float(), v_int(9007199254740991))
+    assert !is_valid(s_float(), v_int(9007199254740993))
+    assert is_valid(s_float(), v_float(9007199254740992.0))
+    // Registration rejects a wider-than-safe declared bound.
+    let r = Registry.new()
+    match r.register(procedure(
+        "wide", s_object([field("n", s_int_range(0, 9223372036854775807))]),
+        s_any(), echo_handler,
+    ).public()) {
+        .Ok(_) => assert false,
+        .Err(_) => {},
+    }
+    // Generated Blood stub enforces the safe range, not full i64.
+    let r2 = Registry.new()
+    let _a = r2.register(procedure(
+        "count", s_object([field("n", s_int())]),
+        s_object([field("n", s_int())]), echo_handler,
+    ).public())
+    let stub = must_gen(gen_blood_client(r2, "demo_client"))
+    assert stub.contains("prim_from_int_range(v, -9007199254740991, 9007199254740991)")
+}
+
+test "rpc04 idem order does not grow on expiry churn below cap" {
+    let r = Registry.new()
+    let _a = r.register(procedure("pay", s_any(), s_any(), now_handler).public())
+    let lim = Limits.default()
+    lim.rate_max_cost = 0
+    lim.idempotency_ttl_ms = 1000
+    let _s = r.set_limits(lim)
+    // Same key re-stored after expiry 3000 times: live store stays
+    // at one record, and the order list must stay bounded too.
+    for i in 0..3000 {
+        let ctx = Ctx.user("ana", []).with_now_ms(1000 + i * 2000)
+        assert r.call_idempotent("pay", v_int(5), ctx, "k1").ok
+    }
+    assert r.idem.len() == 1
+    assert r.idem_order.len() < 1100
+    // Positive edge: the surviving record still replays/conflicts.
+    let last = Ctx.user("ana", []).with_now_ms(1000 + 2999 * 2000)
+    assert code_of(r.call_idempotent("pay", v_int(6), last, "k1"))
+        == "idempotency_conflict"
+    assert r.call_idempotent("pay", v_int(5), last, "k1").ok
+}
+
+test "rpc05 idempotency fingerprint distinguishes float and int" {
+    assert canonical_encode(v_float(1.0)) != canonical_encode(v_int(1))
+    assert canonical_encode(v_float(-0.0)) != canonical_encode(v_float(0.0))
+    assert canonical_encode(v_float(1.0)) == canonical_encode(v_float(1.00))
+    assert canonical_encode(v_text("1")) != canonical_encode(v_int(1))
+    let r = Registry.new()
+    let _a = r.register(procedure("pay", s_any(), s_any(), now_handler).public())
+    let ctx = user_ctx("ana", [])
+    let first = "{\"method\":\"pay\",\"params\":{\"x\":1.0},\"idempotency_key\":\"k1\"}"
+    let as_int = "{\"method\":\"pay\",\"params\":{\"x\":1},\"idempotency_key\":\"k1\"}"
+    let as_float = "{\"method\":\"pay\",\"params\":{\"x\":1.00},\"idempotency_key\":\"k1\"}"
+    assert r.handle(first, ctx).contains("\"now\":1000")
+    // Same key, int instead of float: conflict, never a replay.
+    assert r.handle(as_int, Ctx.user("ana", []).with_now_ms(2000))
+        .contains("\"code\":\"idempotency_conflict\"")
+    // Positive edge: same float value replays the stored envelope.
+    assert r.handle(as_float, Ctx.user("ana", []).with_now_ms(2000))
+        .contains("\"now\":1000")
+}
+
+test "rpc06 codegen non-ascii metadata does not panic or break out" {
+    let r = Registry.new()
+    let _a = r.register(procedure(
+        "greet",
+        s_object([field("lang", s_enum(["héllo", "🌍", "</script>é*/"]))]),
+        s_any(), echo_handler,
+    ).public().describe("héllo 🌍"))
+    let js = must_gen(gen_js_client(r))
+    assert js.contains("héllo")
+    assert js.contains("🌍")
+    assert !js.contains("</script>é")
+    let ts = must_gen(gen_ts_client(r))
+    assert ts.contains("héllo")
+    // Positive edge: plain ASCII generation still works.
+    let r2 = http_registry()
+    assert must_gen(gen_js_client(r2)).contains("transfer")
+}
+
+test "rumi duplicate case-variant csrf headers fail closed" {
+    let body = "{\"method\":\"transfer\",\"params\":1}"
+    let cookie = http_policy_cookie([]).with_csrf_token("s3cret-token")
+    // Correct token under one casing, wrong under another: neither
+    // may be honoured, whichever the map iterates first.
+    let r = http_registry()
+    let dup = post_json(body)
+    dup.headers.insert("X-CSRF-Token", "s3cret-token")
+    dup.headers.insert("x-csrf-token", "wrong-token!")
+    assert r.handle_http(dup, anon(), cookie, 1000).status == 403
+    let dup2 = post_json(body)
+    dup2.headers.insert("x-csrf-token", "s3cret-token")
+    dup2.headers.insert(" X-Csrf-Token ", "wrong-token!")
+    assert r.handle_http(dup2, anon(), cookie, 1000).status == 403
+    // Duplicate custom-header proof likewise fails closed.
+    let dup3 = post_json(body)
+    dup3.headers.insert("X-Bloodstack-Rpc", "1")
+    dup3.headers.insert("x-bloodstack-rpc", "1")
+    assert r.handle_http(dup3, anon(), http_policy_cookie([]), 1000).status == 403
+    // Positive edge: a single header in any casing still proves.
+    assert r.handle_http(
+        post_json(body).with_header("X-CSRF-Token", "s3cret-token"),
+        anon(), cookie, 1000,
+    ).status == 200
+    // Header-count cap: unbounded forwarded headers are refused.
+    let many = post_json(body).with_header("x-bloodstack-rpc", "1")
+    for i in 0..200 {
+        many.headers.insert("x-fill-${i}", "1")
+    }
+    assert r.handle_http(many, anon(), http_policy_cookie([]), 1000).status == 400
+}

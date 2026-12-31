@@ -39,7 +39,9 @@ pub fn decode(text: str) -> Result<Value, str> {
 pub fn encode(v: Value) -> str {
     let out = std.bytes.Bytes.new()
     write_value(mut out, v, false)
-    out.to_str() ?? ""
+    // Built only from valid str bytes and ASCII escapes; fallback
+    // is valid JSON null, never empty (unparseable) text.
+    out.to_str() ?? "null"
 }
 
 /// Encode a `Value` as compact JSON, rejecting non-finite floats.
@@ -62,7 +64,7 @@ fn write_value(mut out: std.bytes.Bytes, v: Value, pretty: bool) {
 pub fn encode_pretty(v: Value) -> str {
     let out = std.bytes.Bytes.new()
     write_value(mut out, v, true)
-    out.to_str() ?? ""
+    out.to_str() ?? "null"
 }
 
 fn write_indent(mut out: std.bytes.Bytes, depth: u64) {

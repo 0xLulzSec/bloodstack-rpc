@@ -221,7 +221,9 @@ fn clean_error_text(text: str) -> str {
             push_utf8(mut out, code)
         }
     }
-    out.to_str() ?? ""
+    // Rebuilt from the text's own codepoints; fallback is a generic
+    // message, never the raw (control-carrying) original.
+    out.to_str() ?? "internal error"
 }
 
 /// Cap a public error's message/details so a handler cannot amplify
@@ -1223,18 +1225,16 @@ fn fingerprint(text: str) -> str {
 }
 
 fn hex_u64(n: u64) -> str {
-    let digits = "0123456789abcdef"
     if n == 0 {
         return "0"
     }
-    let reversed = ""
+    let reversed = Vec.new<str>()
     let rest = n
     loop {
         if rest == 0 {
             break
         }
-        let d = rest % 16
-        reversed.push(digits[d..d + 1])
+        reversed.push(hex_digit((rest % 16).to_u8()))
         rest = rest / 16
     }
     let out = ""
@@ -1244,7 +1244,7 @@ fn hex_u64(n: u64) -> str {
             break
         }
         i = i - 1
-        out.push(reversed[i..i + 1])
+        out.push(reversed[i])
     }
     out
 }
@@ -1504,7 +1504,10 @@ fn Registry.consume_rate(
         }
         name[0..cut].clone()
     } else { name.clone() }
-    let proc_key = "p|${identity}|${shown_name}"
+    // Fingerprint the full name too: truncation alone would make
+    // distinct long names sharing a 128-byte prefix share one
+    // bucket (and let one name burn another's quota).
+    let proc_key = "p|${identity}|${fingerprint(name)}|${shown_name}"
     if r.shared_store is .Some(store) {
         let consume = store.consume_rate
         match consume(
@@ -2035,7 +2038,10 @@ fn envelope_from_json(answer_json: str) -> Envelope {
 /// Canonical encoding for idempotency fingerprints: object keys
 /// sorted recursively, so semantically identical params fingerprint
 /// alike regardless of the order the client serialized them in.
-/// Depth is bounded by the input size check that runs first.
+/// Scalars carry a type tag: plain JSON encoding spells Float 1.0
+/// and Int 1 identically (and -0.0 as 0), which would replay a
+/// stored envelope for params of a different type under `s_any()` /
+/// custom schemas. Depth is bounded by the input size check first.
 fn canonical_encode(value: Value) -> str {
     match value {
         .List(items) => {
@@ -2067,7 +2073,22 @@ fn canonical_encode(value: Value) -> str {
             out.push("}")
             out
         }
-        _ => encode(value),
+        .Null => "null:null",
+        .Bool(b) => if b { "bool:true" } else { "bool:false" },
+        .Int(n) => "int:${n}",
+        .Float(x) => {
+            // Keep -0.0 distinct from 0.0 even if float spelling
+            // drops the sign.
+            let spelled = "${x}"
+            if x == 0.0 && spelled.len() > 0 && spelled.byte(0) == 45 {
+                "float:-0"
+            } else if x == 0.0 {
+                "float:0"
+            } else {
+                "float:${spelled}"
+            }
+        }
+        .Text(s) => "text:${encode(v_text(s))}",
     }
 }
 
@@ -2151,6 +2172,35 @@ fn Registry.store_idem(
     }
     if r.idem_order_head > 4096 && r.idem_order_head * 2 > r.idem_order.len() {
         r.idem_order = r.idem_order.slice(r.idem_order_head, r.idem_order.len())
+        r.idem_order_head = 0
+    }
+    // Churn below the record/byte caps (same key re-stored after
+    // expiry, replacements) never advances the head, so stale order
+    // entries would grow without bound while the live store stays
+    // tiny. Rebuild keeping only entries that still name the live
+    // record's seq once stale entries dominate; the threshold makes
+    // the rebuild amortized O(1) per store.
+    let pending = r.idem_order.len() - r.idem_order_head
+    if pending > 1024 && pending > r.idem.len() * 2 + 1024 {
+        let kept = Vec.new<str>()
+        for idx in r.idem_order_head..r.idem_order.len() {
+            let entry = r.idem_order[idx].clone()
+            let split_at = entry.len()
+            for i in 0..entry.len() {
+                if entry.byte(i) == 124 && split_at == entry.len() {
+                    split_at = i
+                }
+            }
+            if split_at < entry.len() {
+                let entry_seq = parse_u64_text(entry[0..split_at])
+                let key = entry[split_at + 1..entry.len()].clone()
+                let current = r.idem.get_cloned(key)
+                if current is .Some(record) && record.seq == entry_seq {
+                    kept.push(entry)
+                }
+            }
+        }
+        r.idem_order = kept
         r.idem_order_head = 0
     }
 }

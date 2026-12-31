@@ -300,6 +300,13 @@ fn check_value(schema: Schema, value: Value, path: str, cap: u64, mut errors: Ve
                 type_error(mut errors, path, "int", value)
             } else {
                 let v = n ?? 0
+                // s_int crosses JavaScript as `number`: outside the
+                // safe-integer range it would round silently, so the
+                // bound holds even when min/max allow more (or are
+                // absent). Full-range values belong in s_int64 text.
+                if v > 9007199254740991 || v < -9007199254740991 {
+                    errors.push("${path}: ${v} is outside the JS safe-integer range; use s_int64 text")
+                }
                 if min is .Some(lo) && v < lo {
                     errors.push("${path}: ${v} is below the minimum ${lo}")
                 }
@@ -328,8 +335,12 @@ fn check_value(schema: Schema, value: Value, path: str, cap: u64, mut errors: Ve
             }
         }
         .Float { min, max } => {
+            // as_float refuses Int beyond ±2^53-1 rather than
+            // rounding it; say so instead of a bare type error.
             let x = value.as_float()
-            if x is .None {
+            if x is .None && value.as_int() is .Some(_) {
+                errors.push("${path}: integer is outside the JS safe-integer range and cannot promote to float without rounding; use s_int64 text")
+            } else if x is .None {
                 type_error(mut errors, path, "float", value)
             } else {
                 let v = x ?? 0.0
@@ -579,17 +590,20 @@ pub fn schema_value(schema: Schema) -> Value {
 /// Two fields shaping to the same identifier would collide there, so
 /// registration rejects them. Kept in sync with code generation.
 pub fn shaped_field_name(name: str) -> str {
-    let out = ""
+    // Byte accumulation: non-ASCII bytes become "_" one by one, so
+    // no single-byte str slice ever cuts a codepoint in half.
+    let buf = std.bytes.Bytes.new()
     for i in 0..name.len() {
         let b = name.byte(i)
         let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
             || (b >= 48 && b <= 57) || b == 95
         if ok {
-            out.push(name[i..i + 1])
+            buf.push_byte(b)
         } else {
-            out.push("_")
+            buf.push_byte(95)
         }
     }
+    let out = buf.to_str() ?? "field"
     if out.len() == 0 {
         return "field"
     }
@@ -662,7 +676,7 @@ fn schema_problem_at(schema: Schema, depth: u64, in_field: bool) -> Option<str> 
     match schema {
         .Any => .None,
         .Bool => .None,
-        .Int { min, max } => int_range_problem(min, max),
+        .Int { min, max } => int_schema_problem(min, max),
         .Int64 { min, max } => int_range_problem(min, max),
         .Float { min, max } => {
             if min is .Some(lo) && !float_is_finite(lo) {
@@ -777,6 +791,20 @@ fn schema_problem_at(schema: Schema, depth: u64, in_field: bool) -> Option<str> 
             }
         }
     }
+}
+
+/// `s_int` bounds must themselves stay inside the JS safe-integer
+/// range: a wider declared bound promises values validation (and
+/// every JS client) must reject. Absent bounds are fine — validation
+/// enforces the safe range per value. Use `s_int64` for full i64.
+fn int_schema_problem(min: Option<i64>, max: Option<i64>) -> Option<str> {
+    if min is .Some(lo) && lo < -9007199254740991 {
+        return .Some("int minimum is below the JS safe-integer range; use s_int64 text for the full i64 range")
+    }
+    if max is .Some(hi) && hi > 9007199254740991 {
+        return .Some("int maximum is above the JS safe-integer range; use s_int64 text for the full i64 range")
+    }
+    int_range_problem(min, max)
 }
 
 fn int_range_problem(min: Option<i64>, max: Option<i64>) -> Option<str> {

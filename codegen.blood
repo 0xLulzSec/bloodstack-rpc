@@ -58,7 +58,7 @@ fn comment_safe(text: str) -> str {
         }
         n = n + 1
     }
-    (out.to_str() ?? "").trim().clone()
+    (out.to_str() ?? " ").trim().clone()
 }
 
 fn valid_namespace(name: str) -> bool {
@@ -94,7 +94,7 @@ fn valid_namespace(name: str) -> bool {
 fn name_parts(name: str) -> Vec<str> {
     let parts = Vec.new<str>()
     // Copy whole runs between ASCII separators: slicing single bytes
-    // (name[i..i+1]) cuts multi-byte UTF-8 in half and panics.
+    // slicing single bytes cuts multi-byte UTF-8 in half and panics.
     let start: u64 = 0
     for i in 0..name.len() {
         let b = name.byte(i)
@@ -122,7 +122,7 @@ fn upper_first(s: str) -> str {
     if b >= 97 && b <= 122 {
         let head = std.bytes.Bytes.new()
         head.push_byte(b - 32)
-        let out = head.to_str() ?? ""
+        let out = head.to_str() ?? s.clone()
         out.push(s[1..s.len()])
         out
     } else {
@@ -138,7 +138,7 @@ fn lower_first(s: str) -> str {
     if b >= 65 && b <= 90 {
         let head = std.bytes.Bytes.new()
         head.push_byte(b + 32)
-        let out = head.to_str() ?? ""
+        let out = head.to_str() ?? s.clone()
         out.push(s[1..s.len()])
         out
     } else {
@@ -187,7 +187,9 @@ pub fn snake_case(name: str) -> str {
             }
         }
     }
-    out.to_str() ?? ""
+    // Byte-exact copy of valid str parts; fallback is a safe
+    // identifier, never an empty name that could collide silently.
+    out.to_str() ?? "proc"
 }
 
 fn quoted(s: str) -> str {
@@ -208,7 +210,9 @@ fn js_literal(value: Value) -> str {
             out.push_byte(text.byte(i))
         }
     }
-    out.to_str() ?? ""
+    // Byte-exact copy of encoded JSON; fallback is the safe JS
+    // literal null, never empty text embedded in generated code.
+    out.to_str() ?? "null"
 }
 
 /// A JSON-quoted string safe to embed in a JSDoc typedef comment:
@@ -790,7 +794,14 @@ fn emit_from_value(mut g: Gen, schema: Schema, hint: str) {
             out.push("    prim_from_bool(v)\n")
         }
         .Int { min, max } => {
-            out.push("    prim_from_int_range(v, ${min ?? -9223372036854775807 - 1}, ${max ?? 9223372036854775807})\n")
+            // s_int is JS-safe only (schema_problem rejects wider
+            // declared bounds): the Blood stub must enforce the
+            // same range the server and JS stub do, not full i64.
+            let lo = min ?? -9007199254740991
+            let hi = max ?? 9007199254740991
+            let lo = if lo < -9007199254740991 { -9007199254740991 } else { lo }
+            let hi = if hi > 9007199254740991 { 9007199254740991 } else { hi }
+            out.push("    prim_from_int_range(v, ${lo}, ${hi})\n")
         }
         .Int64 { min, max } => {
             out.push("    prim_from_int64_range(v, ${min ?? -9223372036854775807 - 1}, ${max ?? 9223372036854775807})\n")
