@@ -2,6 +2,87 @@
 
 ## Unreleased
 
+- Differential-review hardening (breaking): pre-dispatch rejections
+  (undecodable body, malformed shape, bad version, schema-hash
+  mismatch, empty/oversized batch) are rate-limit charged instead
+  of free; batch answers are capped by the new
+  `Limits.max_batch_response_bytes` (4 MiB, later items answer
+  `payload_too_large` unexecuted); idempotency keys require an
+  identified caller (principal or remote address), params compare
+  canonically (key order irrelevant), the store is byte-bounded by
+  the new `Limits.max_idempotency_store_bytes` (32 MiB), and a
+  record stored without a clock expires once a clock appears;
+  `schema_hash` uses a ~120-bit fingerprint, ignores registration
+  and role-list order, and is cached on the dispatch path (hash
+  values change: regenerate stubs); JS typedefs escape enum/field
+  metadata so `*/`, `</script>`, and U+2028/U+2029 cannot break out
+  of generated comments; rate identities are normalized
+  (trim/lowercase) and the bucket table is hard-capped. Adding the
+  two `Limits` fields breaks exhaustive `Limits { ... }` literals;
+  build limits from `Limits.default()` and mutate fields.
+
+- Error-leak closure (breaking): handler output that fails its
+  schema/size/non-finite checks is a generic masked `internal`, never
+  `invalid_output` with schema details; `err_internal` /
+  `rpc_error_internal` are masked, dispatcher codes are reserved
+  (handler/hook spoofing is normalized), public messages/details are
+  capped, and `not_found`/enum/strict-field errors no longer echo
+  caller-controlled names or the allowed set.
+- Strict objects by default (breaking): `s_object` rejects undeclared
+  fields; `s_object_open` is the explicit opt-out, and undeclared
+  output fields are pruned even then. Text/list schemas carry default
+  length caps.
+- Wire versioning: requests carry `v` (omitted reads as 1), unknown
+  request fields are rejected, envelopes carry `v`, procedures have
+  `.version(n)` / `.deprecated()`, and `Registry.schema_hash()` plus
+  stub stamps detect drift (`schema_hash` handshake fails closed
+  with `version_unsupported`, HTTP 426).
+- Codegen hardening (breaking): `gen_js_client` / `gen_blood_client`
+  return `Result` and fail on identifier collisions, struct-hint
+  reuse with a different schema, and invalid namespaces;
+  descriptions cannot escape their comment and non-identifier fields
+  are quoted in JS typedefs.
+- Float/i64 exactness: NaN/±Inf are rejected in schemas (including
+  `s_any`), inputs, and outputs; envelopes encode via the checked
+  path; JSON integers beyond i64 and `1e999` are rejected instead of
+  rounding; `s_int64` carries the full i64 range as canonical text.
+- Schema registration validation: inverted/non-finite ranges, empty
+  or duplicated enums, duplicated/colliding field names,
+  required-but-optional fields, and nested optional/nullable wrappers
+  fail at startup. `s_custom` adds server-side custom checks.
+- Client timeout/idempotency: server-side idempotency keys for
+  mutations (stored envelope replay, `idempotency_conflict` on param
+  mismatch, TTL + capacity bounds); the JS client gains timeout/abort,
+  request ids, structured transport errors, runtime input validation,
+  and unsafe-integer detection; the Blood client gains `_with`
+  idempotency forms and range/length/strict response checks.
+- JSON duplicate object keys are rejected.
+- Secure defaults (breaking): procedures require a signed-in caller and
+  count as mutations until `.public()` / `.query()` say otherwise;
+  `Registry.add` keeps those defaults and `Registry.add_public` is the
+  explicit public form. `Registry.describe(ctx)` is admin-only.
+  Dispatch (`call`, `call_json`, `handle`, `handle_http`) takes the
+  registry mutably for rate-limit state.
+- HTTP transport contract (`handle_http`): POST-only mutations,
+  GET only for `.query()` procedures, `application/json` required,
+  CSRF proof for cookie-authenticated mutations (token, custom
+  header, allowlisted Origin, or `Sec-Fetch-Site: same-origin`), and
+  envelope-code to HTTP-status mapping with `Retry-After`.
+- Resource limits on by default (`Limits`): 1 MiB body, 50-item
+  batches rejected whole, 50 validation details, 128-byte request
+  ids, 100k input/output nodes, and a 600-cost-per-minute rate limit
+  per caller and per caller+procedure (batch items and unknown-name
+  probing included) answering `rate_limited` with `retry_after_ms`.
+  Rate limiting needs `ctx.with_now_ms(...)` and fails closed without
+  a clock; `rate_max_cost: 0` disables it explicitly.
+- Auth hardening: empty principal/role never authenticate,
+  `.require_any_role` / `.require_all_roles`, auth and cost validated
+  at registration, hooks compose via `add_auth_hook` and also run for
+  unknown procedures, `forbidden` no longer names the required role.
+- JS client: `csrfToken` and `credentials` options, always sends the
+  `x-bloodstack-rpc` header, and custom headers can no longer
+  override `content-type` or the CSRF headers.
+
 - Library shape for registry listing (bloodbank): removed `entry` from the
   library manifest, declared `caps: []` (smallest true set; see manifest),
   moved the example program to the `examples/` workspace member, and pinned

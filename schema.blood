@@ -12,11 +12,26 @@ namespace bloodstack_rpc
 // schema accepts only integers; a `Float` schema accepts integers too
 // and treats them as floats. Text length limits count Unicode
 // characters, not bytes.
+//
+// Secure defaults: objects are strict (undeclared fields are rejected)
+// unless `s_object_open` is used explicitly, text and lists carry a
+// generous default length cap, and non-finite floats (NaN, ±Inf) are
+// rejected everywhere, including inside `s_any()`. `s_int()` values
+// cross JavaScript as `number`, so they must stay within the JS safe
+// integer range (±9007199254740991); use `s_int64()` — a canonical
+// decimal string on the wire, `i64` in the Blood stub, `string` in
+// the JS stub — for the full i64 range. Schemas are validated at
+// registration (`schema_problem`): inverted ranges, empty or
+// duplicated enums, duplicated or colliding field names, and similar
+// misconfigurations fail at startup, not per request.
 
 pub enum Schema {
     Any
     Bool
     Int { min: Option<i64>, max: Option<i64> }
+    /// Full-range i64 carried as a canonical decimal string, so no
+    /// precision is lost in JavaScript.
+    Int64 { min: Option<i64>, max: Option<i64> }
     Float { min: Option<f64>, max: Option<f64> }
     Text { min_len: u64, max_len: Option<u64> }
     Enum(Vec<str>)
@@ -26,6 +41,10 @@ pub enum Schema {
     Optional(Box<Schema>)
     /// The value may be null, but the field itself must be present.
     Nullable(Box<Schema>)
+    /// Server-side custom check. The name travels in introspection
+    /// and the schema hash; generated clients cannot run it and treat
+    /// the value as `any` (the server still enforces it).
+    Custom { name: str, check: fn(Value) -> bool }
 }
 
 pub struct Field {
@@ -46,13 +65,25 @@ pub fn s_int_range(min: i64, max: i64) -> Schema {
 
 pub fn s_int_min(min: i64) -> Schema { .Int { min: .Some(min), max: .None } }
 pub fn s_int_max(max: i64) -> Schema { .Int { min: .None, max: .Some(max) } }
+
+/// Full-range i64 as a canonical decimal string on the wire
+/// (`"9007199254740993"`), safe through JavaScript.
+pub fn s_int64() -> Schema { .Int64 { min: .None, max: .None } }
+
+pub fn s_int64_range(min: i64, max: i64) -> Schema {
+    .Int64 { min: .Some(min), max: .Some(max) }
+}
+
 pub fn s_float() -> Schema { .Float { min: .None, max: .None } }
 
 pub fn s_float_range(min: f64, max: f64) -> Schema {
     .Float { min: .Some(min), max: .Some(max) }
 }
 
-pub fn s_text() -> Schema { .Text { min_len: 0, max_len: .None } }
+/// Text of at most 100,000 characters by default; use `s_text_len`
+/// for a tighter (or explicitly larger, up to the registration cap)
+/// bound.
+pub fn s_text() -> Schema { .Text { min_len: 0, max_len: .Some(100000) } }
 
 pub fn s_text_len(min_len: u64, max_len: u64) -> Schema {
     .Text { min_len: min_len, max_len: .Some(max_len) }
@@ -61,26 +92,45 @@ pub fn s_text_len(min_len: u64, max_len: u64) -> Schema {
 /// Text restricted to a fixed set of allowed values.
 pub fn s_enum(values: Vec<str>) -> Schema { .Enum(values.clone()) }
 
+/// A list of at most 100,000 items by default; use `s_list_len` for
+/// a tighter bound.
 pub fn s_list(items: Schema) -> Schema {
-    .List { items: Box.new(items.clone()), min_len: 0, max_len: .None }
+    .List { items: Box.new(items.clone()), min_len: 0, max_len: .Some(100000) }
 }
 
 pub fn s_list_len(items: Schema, min_len: u64, max_len: u64) -> Schema {
     .List { items: Box.new(items.clone()), min_len: min_len, max_len: .Some(max_len) }
 }
 
-/// An object schema. Unknown fields are allowed and passed through.
+/// An object schema. Strict by default: fields it does not declare
+/// are rejected, so an extra `is_admin` / `tenant_id` in the input
+/// never reaches the handler and an extra internal field in the
+/// output never reaches the client.
 pub fn s_object(fields: Vec<Field>) -> Schema {
-    .Object { fields: fields.clone(), strict: false }
+    .Object { fields: fields.clone(), strict: true }
 }
 
-/// An object schema that rejects fields it does not declare.
+/// Same as `s_object` (strict is the default); kept for explicitness.
 pub fn s_object_strict(fields: Vec<Field>) -> Schema {
     .Object { fields: fields.clone(), strict: true }
 }
 
+/// An object schema that explicitly allows undeclared fields. Input
+/// extras pass through to the handler; output extras are still
+/// pruned to the declared fields before they reach the client.
+pub fn s_object_open(fields: Vec<Field>) -> Schema {
+    .Object { fields: fields.clone(), strict: false }
+}
+
 pub fn s_optional(inner: Schema) -> Schema { .Optional(Box.new(inner.clone())) }
 pub fn s_nullable(inner: Schema) -> Schema { .Nullable(Box.new(inner.clone())) }
+
+/// A custom server-side check (pattern, format, checksum, ...).
+/// `name` identifies it in introspection and the schema hash;
+/// generated clients treat the value as `any`.
+pub fn s_custom(name: str, check: fn(Value) -> bool) -> Schema {
+    .Custom { name: name.clone(), check: check }
+}
 
 /// A required object field.
 pub fn field(name: str, schema: Schema) -> Field {
@@ -98,6 +148,7 @@ pub fn Schema.kind(s: Schema) -> str {
         .Any => "any",
         .Bool => "bool",
         .Int { .. } => "int",
+        .Int64 { .. } => "int64",
         .Float { .. } => "float",
         .Text { .. } => "text",
         .Enum(_) => "enum",
@@ -105,6 +156,7 @@ pub fn Schema.kind(s: Schema) -> str {
         .Object { .. } => "object",
         .Optional(_) => "optional",
         .Nullable(_) => "nullable",
+        .Custom { .. } => "custom",
     }
 }
 
@@ -157,12 +209,78 @@ fn char_count(s: str) -> u64 {
     n
 }
 
+/// True for NaN and both infinities.
+pub fn float_is_finite(x: f64) -> bool {
+    x == x && x <= 1.7976931348623157e308 && x >= -1.7976931348623157e308
+}
+
+/// True when any float nested in `value` is NaN or infinite. Such a
+/// value has no JSON spelling and must never cross the wire (it would
+/// otherwise be silently written as `null`).
+pub fn value_has_non_finite(value: Value) -> bool {
+    non_finite_at(value, 0)
+}
+
+fn non_finite_at(value: Value, depth: u64) -> bool {
+    if depth > 128 {
+        return true
+    }
+    match value {
+        .Float(x) => !float_is_finite(x),
+        .List(items) => {
+            for item in items {
+                if non_finite_at(item, depth + 1) { return true }
+            }
+            false
+        }
+        .Object(fields) => {
+            for key in fields.keys_view() {
+                if non_finite_at(fields.get_cloned(key) ?? .Null, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Parse a canonical i64 decimal string: optional `-`, digits, no
+/// leading zeros (except `0` itself), no `+`, spaces, or `-0`.
+/// Returns `.None` for anything else, including out-of-range values.
+pub fn parse_int64_text(s: str) -> Option<i64> {
+    if s.len() == 0 || s.len() > 20 {
+        return .None
+    }
+    let start = if s.byte(0) == 45 { 1 } else { 0 }
+    if start >= s.len() {
+        return .None
+    }
+    if s.len() - start > 1 && s.byte(start) == 48 {
+        return .None
+    }
+    if start == 1 && s.len() == 2 && s.byte(1) == 48 {
+        return .None
+    }
+    for i in start..s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 {
+            return .None
+        }
+    }
+    try std.num.parse_i64(s)
+}
+
 fn check_value(schema: Schema, value: Value, path: str, cap: u64, mut errors: Vec<str>) {
     if errors.len() >= cap {
         return
     }
     match schema {
-        .Any => {}
+        .Any => {
+            if value_has_non_finite(value) {
+                errors.push("${path}: non-finite floats are not valid here")
+            }
+        }
         .Bool => {
             if value.as_bool() is .None {
                 type_error(mut errors, path, "bool", value)
@@ -182,20 +300,40 @@ fn check_value(schema: Schema, value: Value, path: str, cap: u64, mut errors: Ve
                 }
             }
         }
+        .Int64 { min, max } => {
+            let t = value.as_text()
+            if t is .None {
+                type_error(mut errors, path, "int64 text", value)
+            } else {
+                let parsed = parse_int64_text(t ?? "")
+                if parsed is .None {
+                    errors.push("${path}: not a canonical int64 decimal string")
+                } else {
+                    let v = parsed ?? 0
+                    if min is .Some(lo) && v < lo {
+                        errors.push("${path}: ${v} is below the minimum ${lo}")
+                    }
+                    if max is .Some(hi) && v > hi {
+                        errors.push("${path}: ${v} is above the maximum ${hi}")
+                    }
+                }
+            }
+        }
         .Float { min, max } => {
             let x = value.as_float()
             if x is .None {
                 type_error(mut errors, path, "float", value)
             } else {
                 let v = x ?? 0.0
-                if v != v {
-                    errors.push("${path}: NaN is not a valid float here")
-                }
-                if min is .Some(lo) && v < lo {
-                    errors.push("${path}: ${v} is below the minimum ${lo}")
-                }
-                if max is .Some(hi) && v > hi {
-                    errors.push("${path}: ${v} is above the maximum ${hi}")
+                if !float_is_finite(v) {
+                    errors.push("${path}: non-finite floats are not valid here")
+                } else {
+                    if min is .Some(lo) && v < lo {
+                        errors.push("${path}: ${v} is below the minimum ${lo}")
+                    }
+                    if max is .Some(hi) && v > hi {
+                        errors.push("${path}: ${v} is above the maximum ${hi}")
+                    }
                 }
             }
         }
@@ -218,13 +356,10 @@ fn check_value(schema: Schema, value: Value, path: str, cap: u64, mut errors: Ve
             if t is .None {
                 type_error(mut errors, path, "one of the allowed text values", value)
             } else if !values.contains(t ?? "") {
-                let shown = t ?? ""
-                let allowed = join_text(values, ", ")
-                if shown.len() > 64 {
-                    errors.push("${path}: value is not one of the allowed values (${allowed})")
-                } else {
-                    errors.push("${path}: '${shown}' is not one of the allowed values (${allowed})")
-                }
+                // Neither the caller's value nor the allowed set is
+                // echoed: both can carry data the caller should not
+                // learn (or inject into logs) from an error.
+                errors.push("${path}: value is not one of the allowed values")
             }
         }
         .List { items, min_len, max_len } => {
@@ -276,11 +411,9 @@ fn check_value(schema: Schema, value: Value, path: str, cap: u64, mut errors: Ve
                             if f.name == k { declared = true }
                         }
                         if !declared {
-                            if k.len() > 64 {
-                                errors.push("${path}: a field is not declared in the schema")
-                            } else {
-                                errors.push("${path}.${k}: field is not declared in the schema")
-                            }
+                            // The undeclared name is caller-controlled;
+                            // do not echo it into the error.
+                            errors.push("${path}: a field is not declared in the schema")
                         }
                     }
                 }
@@ -296,16 +429,65 @@ fn check_value(schema: Schema, value: Value, path: str, cap: u64, mut errors: Ve
                 check_value(inner.get(), value, path, cap, mut errors)
             }
         }
+        .Custom { name, check } => {
+            if value_has_non_finite(value) {
+                errors.push("${path}: non-finite floats are not valid here")
+            } else if !check(value.clone()) {
+                errors.push("${path}: failed the '${name}' check")
+            }
+        }
     }
 }
 
-fn join_text(parts: Vec<str>, sep: str) -> str {
-    let out = ""
-    for i in 0..parts.len() {
-        if i > 0 { out.push(sep) }
-        out.push(parts[i])
+/// Prune a handler result to the fields its output schema declares,
+/// recursively. Even an explicitly open object schema never lets an
+/// undeclared field reach the client. Non-object schemas pass the
+/// value through (validation has already run).
+pub fn prune_to_schema(schema: Schema, value: Value) -> Value {
+    match schema {
+        .Object { fields, .. } => {
+            match value {
+                .Object(map) => {
+                    let out = v_obj()
+                    for f in fields {
+                        let present = map.get_cloned(f.name)
+                        if present is .Some(v) {
+                            out.set(f.name, prune_to_schema(f.schema, v))
+                        }
+                    }
+                    out
+                }
+                _ => value.clone(),
+            }
+        }
+        .List { items, .. } => {
+            match value {
+                .List(xs) => {
+                    let out = Vec.new<Value>()
+                    for x in xs {
+                        out.push(prune_to_schema(items.get(), x))
+                    }
+                    v_list(out)
+                }
+                _ => value.clone(),
+            }
+        }
+        .Optional(inner) => {
+            if value.is_null() {
+                value.clone()
+            } else {
+                prune_to_schema(inner.get(), value)
+            }
+        }
+        .Nullable(inner) => {
+            if value.is_null() {
+                value.clone()
+            } else {
+                prune_to_schema(inner.get(), value)
+            }
+        }
+        _ => value.clone(),
     }
-    out
 }
 
 // ---------- schema as a value (introspection / code generation) ----------
@@ -321,6 +503,13 @@ pub fn schema_value(schema: Schema) -> Value {
             out.set("kind", v_text("int"))
             if min is .Some(lo) { out.set("min", v_int(lo)) }
             if max is .Some(hi) { out.set("max", v_int(hi)) }
+        }
+        .Int64 { min, max } => {
+            out.set("kind", v_text("int64"))
+            // Bounds travel as text too: they may exceed the JS safe
+            // integer range.
+            if min is .Some(lo) { out.set("min", v_text("${lo}")) }
+            if max is .Some(hi) { out.set("max", v_text("${hi}")) }
         }
         .Float { min, max } => {
             out.set("kind", v_text("float"))
@@ -367,6 +556,237 @@ pub fn schema_value(schema: Schema) -> Value {
             out.set("kind", v_text("nullable"))
             out.set("inner", schema_value(inner.get()))
         }
+        .Custom { name, .. } => {
+            out.set("kind", v_text("custom"))
+            out.set("name", v_text(name))
+        }
     }
     out
+}
+
+// ---------- schema validation (at registration) ----------
+
+/// The identifier a field name becomes in the generated Blood stub.
+/// Two fields shaping to the same identifier would collide there, so
+/// registration rejects them. Kept in sync with code generation.
+pub fn shaped_field_name(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 95
+        if ok {
+            out.push(name[i..i + 1])
+        } else {
+            out.push("_")
+        }
+    }
+    if out.len() == 0 {
+        return "field"
+    }
+    let first = out.byte(0)
+    if first >= 48 && first <= 57 {
+        let prefixed = "f_"
+        prefixed.push(out)
+        return prefixed
+    }
+    let reserved = ["type", "match", "fn", "let", "struct", "enum", "pub",
+        "priv", "namespace", "test", "loop", "for", "in", "if", "else",
+        "return", "break", "continue", "move", "mut", "needs", "fails",
+        "fail", "try", "catch", "provide", "is", "where", "trait", "impl"]
+    for word in reserved {
+        if word == out {
+            out.push("_")
+        }
+    }
+    out
+}
+
+fn valid_field_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 128 {
+        return false
+    }
+    if name == "__proto__" {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        // No controls, quotes, or backslashes: field names are
+        // embedded in generated code and error paths.
+        if b < 32 || b == 127 || b == 34 || b == 39 || b == 92 {
+            return false
+        }
+    }
+    true
+}
+
+fn valid_custom_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 64 {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 95 || b == 45 || b == 46
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Why a schema is unusable, or `.None` when it is sound. Checked at
+/// registration so a misconfigured procedure fails at startup:
+/// inverted or non-finite ranges, length bounds that cannot hold,
+/// empty/duplicated enum values, duplicated field names, field names
+/// that collide after identifier shaping, required-but-optional
+/// fields, nested optional/nullable wrappers, and excessive depth
+/// or breadth.
+pub fn schema_problem(schema: Schema) -> Option<str> {
+    schema_problem_at(schema, 0, false)
+}
+
+fn schema_problem_at(schema: Schema, depth: u64, in_field: bool) -> Option<str> {
+    if depth > 32 {
+        return .Some("schema is nested deeper than 32 levels")
+    }
+    match schema {
+        .Any => .None,
+        .Bool => .None,
+        .Int { min, max } => int_range_problem(min, max),
+        .Int64 { min, max } => int_range_problem(min, max),
+        .Float { min, max } => {
+            if min is .Some(lo) && !float_is_finite(lo) {
+                return .Some("float minimum must be finite")
+            }
+            if max is .Some(hi) && !float_is_finite(hi) {
+                return .Some("float maximum must be finite")
+            }
+            if min is .Some(lo) && max is .Some(hi) && lo > hi {
+                return .Some("float minimum is above the maximum")
+            }
+            .None
+        }
+        .Text { min_len, max_len } => len_problem("text", min_len, max_len),
+        .Enum(values) => {
+            if values.len() == 0 {
+                return .Some("enum must declare at least one value")
+            }
+            if values.len() > 256 {
+                return .Some("enum must declare at most 256 values")
+            }
+            for i in 0..values.len() {
+                let v = values[i]
+                if v.len() == 0 || v.len() > 256 {
+                    return .Some("enum values must be 1..=256 bytes")
+                }
+                for j in 0..v.len() {
+                    if v.byte(j) < 32 {
+                        return .Some("enum values must not contain control characters")
+                    }
+                }
+                for k in i + 1..values.len() {
+                    if values[k] == v {
+                        return .Some("enum values must be unique")
+                    }
+                }
+            }
+            .None
+        }
+        .List { items, min_len, max_len } => {
+            let len_issue = len_problem("list", min_len, max_len)
+            if len_issue is .Some(_) {
+                return len_issue
+            }
+            match items.get() {
+                .Optional(_) => .Some(
+                    "optional is only for object fields; use nullable for list items",
+                ),
+                _ => schema_problem_at(items.get(), depth + 1, false),
+            }
+        }
+        .Object { fields, .. } => {
+            if fields.len() > 256 {
+                return .Some("object must declare at most 256 fields")
+            }
+            for i in 0..fields.len() {
+                let f = fields[i]
+                if !valid_field_name(f.name) {
+                    return .Some(
+                        "field names must be 1..=128 bytes without controls, quotes, or backslashes, and not __proto__",
+                    )
+                }
+                for k in i + 1..fields.len() {
+                    if fields[k].name == f.name {
+                        return .Some("field names must be unique: ${f.name}")
+                    }
+                    if shaped_field_name(fields[k].name) == shaped_field_name(f.name) {
+                        return .Some(
+                            "field names ${f.name} and ${fields[k].name} collide in generated stubs",
+                        )
+                    }
+                }
+                if f.required {
+                    match f.schema {
+                        .Optional(_) => return .Some(
+                            "field ${f.name} is required but optional; use opt_field for a field that may be absent, or s_nullable for a present-but-null field",
+                        ),
+                        _ => {}
+                    }
+                }
+                let issue = schema_problem_at(f.schema, depth + 1, true)
+                if issue is .Some(_) {
+                    return issue
+                }
+            }
+            .None
+        }
+        .Optional(inner) => {
+            if !in_field {
+                return .Some("optional is only for object fields; use s_nullable elsewhere")
+            }
+            match inner.get() {
+                .Optional(_) => .Some("optional must not wrap optional"),
+                .Nullable(_) => .Some("optional must not wrap nullable; pick one"),
+                _ => schema_problem_at(inner.get(), depth + 1, false),
+            }
+        }
+        .Nullable(inner) => {
+            match inner.get() {
+                .Optional(_) => .Some("nullable must not wrap optional; pick one"),
+                .Nullable(_) => .Some("nullable must not wrap nullable"),
+                _ => schema_problem_at(inner.get(), depth + 1, false),
+            }
+        }
+        .Custom { name, .. } => {
+            if valid_custom_name(name) {
+                .None
+            } else {
+                .Some("custom check names must be 1..=64 bytes of letters, digits, '_', '-', '.'")
+            }
+        }
+    }
+}
+
+fn int_range_problem(min: Option<i64>, max: Option<i64>) -> Option<str> {
+    if min is .Some(lo) && max is .Some(hi) && lo > hi {
+        .Some("integer minimum is above the maximum")
+    } else {
+        .None
+    }
+}
+
+fn len_problem(what: str, min_len: u64, max_len: Option<u64>) -> Option<str> {
+    if min_len > 1000000 {
+        return .Some("${what} minimum length must be at most 1000000")
+    }
+    if max_len is .Some(hi) {
+        if hi > 1000000 {
+            return .Some("${what} maximum length must be at most 1000000")
+        }
+        if min_len > hi {
+            return .Some("${what} minimum length is above the maximum")
+        }
+    }
+    .None
 }

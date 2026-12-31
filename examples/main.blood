@@ -39,19 +39,19 @@ fn demo_registry() -> Registry {
         s_object_strict([field("a", s_int()), field("b", s_int())]),
         s_object([field("sum", s_int())]),
         demo_add,
-    ).describe("Add two integers.")
+    ).describe("Add two integers.").public().query()
     let greet = procedure(
         "greet",
         s_object([field("name", s_text_len(1, 40)), opt_field("loud", s_bool())]),
         s_object([field("message", s_text())]),
         demo_greet,
-    ).describe("Greet someone by name.")
+    ).describe("Greet someone by name.").public().query()
     let stats = procedure(
         "admin.stats",
         s_object([]),
         s_object([field("uptime_seconds", s_int_min(0)), field("mode", s_enum(["demo", "live"]))]),
         demo_stats,
-    ).describe("Server statistics.").require_role("admin")
+    ).describe("Server statistics.").require_role("admin").query()
     let _a = r.register(add)
     let _b = r.register(greet)
     let _c = r.register(stats)
@@ -60,18 +60,31 @@ fn demo_registry() -> Registry {
 
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let r = demo_registry()
-    let anon = Ctx.anonymous()
-    let admin = Ctx.user("ana", ["admin"])
+    let anon = Ctx.anonymous().with_now_ms(1000)
+    let admin = Ctx.user("ana", ["admin"]).with_now_ms(1000)
     std.sys.Stdio.write_out("procedures: ${join_names(r.names())}\n")?
     std.sys.Stdio.write_out("${r.handle("{\"method\":\"math.add\",\"params\":{\"a\":2,\"b\":3},\"id\":1}", anon)}\n")?
     std.sys.Stdio.write_out("${r.handle("{\"method\":\"greet\",\"params\":{\"name\":\"Ana\"}}", admin)}\n")?
     std.sys.Stdio.write_out("${r.handle("{\"method\":\"admin.stats\",\"params\":{}}", anon)}\n")?
     std.sys.Stdio.write_out("${r.handle("{\"method\":\"admin.stats\",\"params\":{}}", admin)}\n")?
     std.sys.Stdio.write_out("${r.handle("[{\"method\":\"math.add\",\"params\":{\"a\":1,\"b\":1}},{\"method\":\"nope\"}]", anon)}\n")?
+    let csrf = r.handle_http(
+        http_request("POST", "text/plain", "{\"method\":\"math.add\",\"params\":{\"a\":1,\"b\":1}}"),
+        anon,
+        http_policy_cookie([]),
+        1000,
+    )
+    std.sys.Stdio.write_out("csrf-shaped request: HTTP ${csrf.status} ${csrf.body}\n")?
     std.sys.Stdio.write_out("\n--- JavaScript client ---\n")?
-    std.sys.Stdio.write_out(gen_js_client(r))?
+    match gen_js_client(r) {
+        .Ok(js) => std.sys.Stdio.write_out(js)?,
+        .Err(e) => std.sys.Stdio.write_out("generation failed: ${e.message}\n")?,
+    }
     std.sys.Stdio.write_out("\n--- Blood client ---\n")?
-    std.sys.Stdio.write_out(gen_blood_client(r, "demo_client"))?
+    match gen_blood_client(r, "demo_client") {
+        .Ok(src) => std.sys.Stdio.write_out(src)?,
+        .Err(e) => std.sys.Stdio.write_out("generation failed: ${e.message}\n")?,
+    }
 }
 
 fn join_names(names: Vec<str>) -> str {

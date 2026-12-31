@@ -36,6 +36,16 @@ namespace bloodstack_rpc
 // Responses map envelope codes to HTTP status; batches answer 200
 // with per-item envelopes (transport-level rejections still use their
 // own status). `retry_after_seconds` is set on 429 responses.
+//
+// Rate-limit charging: dispatched calls and pre-dispatch shape
+// rejections (undecodable body, malformed fields, bad version,
+// schema-hash mismatch, empty/oversized batch) are charged to the
+// caller. Method, content-type, and CSRF rejections are not: they
+// can be triggered cross-site with a victim's cookie attached, and
+// charging them would let an attacker burn the victim's quota.
+// An undecodable body is only reached with a JSON content type on
+// POST (which a cross-site simple request cannot set), so charging
+// it cannot be aimed at a victim the same way.
 
 /// One HTTP request as the host received it. Header names are matched
 /// case-insensitively; values are used as sent.
@@ -157,8 +167,11 @@ pub fn http_status_for_code(code: str) -> u64 {
         "unsupported_media_type" => 415,
         "invalid_input" => 422,
         "rate_limited" => 429,
-        "invalid_output" => 500,
+        "idempotency_conflict" => 409,
+        "version_unsupported" => 426,
+        "timeout" => 504,
         "internal" => 500,
+        // Public handler/domain errors and anything unrecognized.
         _ => 400,
     }
 }
@@ -293,10 +306,15 @@ pub fn Registry.handle_http(
         )
     }
     let request = match decode(req.body) {
-        .Err(msg) => return http_error(400, "bad_request", msg),
+        .Err(msg) => {
+            if r.charge_rejection(ctx.with_now_ms(now_ms), "") is .Some(denied) {
+                return http_response_for(denied.to_value())
+            }
+            return http_error(400, "bad_request", msg)
+        }
         .Ok(value) => value,
     }
-    let mutation = request_is_mutation(r.clone(), request.clone())
+    let mutation = request_is_mutation(r, request)
     if method == "get" && mutation {
         return http_error(
             405,
@@ -304,7 +322,7 @@ pub fn Registry.handle_http(
             "mutations and batches require POST; only .query() procedures may use GET",
         )
     }
-    if policy.cookie_auth && mutation && !csrf_proven(req.clone(), policy.clone()) {
+    if policy.cookie_auth && mutation && !csrf_proven(req, policy) {
         return http_error(
             403,
             "csrf_failed",
@@ -327,20 +345,20 @@ fn http_response_for(answer: Value) -> HttpResponse {
             }
             HttpResponse {
                 status: 200,
-                body: encode(answer),
+                body: encode_answer(answer),
                 retry_after_seconds: ceil_seconds(retry_ms),
             }
         }
         _ => {
             let ok = (answer.get("ok") ?? v_bool(false)).as_bool() ?? false
             if ok {
-                HttpResponse { status: 200, body: encode(answer), retry_after_seconds: 0 }
+                HttpResponse { status: 200, body: encode_answer(answer), retry_after_seconds: 0 }
             } else {
                 let error = answer.get("error") ?? v_obj()
                 let code = (error.get("code") ?? v_text("internal")).as_text() ?? "internal"
                 HttpResponse {
                     status: http_status_for_code(code),
-                    body: encode(answer),
+                    body: encode_answer(answer),
                     retry_after_seconds: ceil_seconds(envelope_retry_ms(answer)),
                 }
             }

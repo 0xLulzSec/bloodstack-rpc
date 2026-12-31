@@ -1,16 +1,92 @@
 namespace bloodstack_rpc
 
 // Client stub generation. Both generators read the same registry the
-// server dispatches from, so a stub cannot drift from the procedures it
-// calls: regenerate after changing a schema and the types follow.
+// server dispatches from, and stamp the stub with the wire protocol
+// version and the registry schema hash, so a stale stub is detected
+// (send the hash back as `schema_hash`) instead of drifting silently.
 //
-// The JavaScript stub is an ES module with JSDoc types and a fetch-based
-// client; it throws an `RpcError` carrying the envelope's code, message,
-// and details. The Blood stub is typed structs plus conversions and a
-// `Client` over a caller-supplied transport function, so it works over
-// HTTP, a socket, or an in-process call to `Registry.handle`. The Blood
-// stub checks the shape of responses (and enum membership); range and
-// length constraints are enforced by the server.
+// Generation fails hard (`Result` error) on anything that would
+// produce broken or ambiguous code: an invalid Blood namespace, two
+// procedures shaping to the same stub identifier, a field collision,
+// or a struct hint reused for two different schemas. Descriptions are
+// flattened to a single safe comment line; every other embedded
+// string is JSON-quoted, so registry metadata cannot inject code
+// into a stub.
+//
+// The JavaScript stub is an ES module with JSDoc types and a
+// fetch-based client: per-call timeout/abort, request ids,
+// idempotency keys, structured transport errors, runtime input
+// validation (output validation opt-in), and detection of integers
+// beyond the JS safe range. The Blood stub is typed structs plus
+// conversions and a `Client` over a caller-supplied transport
+// function; its response conversions check shape, enum membership,
+// ranges, lengths, and strict-object fields.
+
+/// Flatten a description into one safe comment line: control
+/// characters (including newlines), the Unicode line/paragraph
+/// separators U+2028/U+2029 and NEL U+0085 (line terminators to a
+/// JS lexer, so they would end a `//` comment) become spaces, `*/`
+/// and `</` are broken up (comment terminator, and `</script>`
+/// breakout if the stub is ever inlined in HTML), and the result is
+/// capped. A description can never escape its comment into
+/// generated code.
+fn comment_safe(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n: u64 = 0
+    let prev: u64 = 0
+    for c in text.chars() {
+        if n >= 200 {
+            break
+        }
+        let cp: u32 = c
+        let code = cp.to_u64()
+        if code < 32 || code == 133 || code == 8232 || code == 8233 {
+            out.push_str(" ")
+            prev = 32
+        } else if prev == 42 && code == 47 {
+            // Break up a comment terminator.
+            out.push_str(" /")
+            prev = 47
+        } else if prev == 60 && code == 47 {
+            // Break up a script-element terminator.
+            out.push_str(" /")
+            prev = 47
+        } else {
+            push_utf8(mut out, code)
+            prev = code
+        }
+        n = n + 1
+    }
+    (out.to_str() ?? "").trim().clone()
+}
+
+fn valid_namespace(name: str) -> bool {
+    if name.len() == 0 || name.len() > 64 {
+        return false
+    }
+    let first = name.byte(0)
+    if !((first >= 97 && first <= 122) || first == 95) {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+        if !ok {
+            return false
+        }
+    }
+    let reserved = ["type", "match", "fn", "let", "struct", "enum", "pub",
+        "priv", "namespace", "test", "loop", "for", "in", "if", "else",
+        "return", "break", "continue", "move", "mut", "needs", "fails",
+        "fail", "try", "catch", "provide", "is", "where", "trait", "impl",
+        "bloodstack_rpc", "std"]
+    for word in reserved {
+        if word == name {
+            return false
+        }
+    }
+    true
+}
 
 // ---------- name shaping ----------
 
@@ -113,51 +189,86 @@ pub fn snake_case(name: str) -> str {
     out
 }
 
-/// A field name made safe as a Blood identifier.
-fn blood_field_name(name: str) -> str {
+fn quoted(s: str) -> str {
+    encode(v_text(s))
+}
+
+/// A JSON document safe to embed as a JS literal (no `</script>`
+/// breakout if the module is ever inlined).
+fn js_literal(value: Value) -> str {
+    let text = encode(value)
     let out = ""
-    for i in 0..name.len() {
-        let b = name.byte(i)
-        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
-            || (b >= 48 && b <= 57) || b == 95
-        if ok {
-            out.push(name[i..i + 1])
+    for i in 0..text.len() {
+        if text.byte(i) == 60 {
+            out.push("\\u003c")
         } else {
-            out.push("_")
-        }
-    }
-    if out.len() == 0 {
-        return "field"
-    }
-    let first = out.byte(0)
-    if first >= 48 && first <= 57 {
-        let prefixed = "f_"
-        prefixed.push(out)
-        return prefixed
-    }
-    let reserved = ["type", "match", "fn", "let", "struct", "enum", "pub",
-        "priv", "namespace", "test", "loop", "for", "in", "if", "else",
-        "return", "break", "continue", "move", "mut", "needs", "fails",
-        "fail", "try", "catch", "provide", "is", "where", "trait", "impl"]
-    for word in reserved {
-        if word == out {
-            out.push("_")
+            out.push(text[i..i + 1])
         }
     }
     out
 }
 
-fn quoted(s: str) -> str {
-    encode(v_text(s))
+/// A JSON-quoted string safe to embed in a JSDoc typedef comment:
+/// `<` is escaped (no `</script>` breakout) and `*/` is broken up
+/// with a unicode escape (no comment terminator), while the literal
+/// still denotes exactly the same string. Enum values and field
+/// names reach typedefs through here; both may legally contain
+/// `*`, `/`, and `<`, so plain quoting would let registry metadata
+/// terminate the comment and inject code into the stub.
+fn quoted_comment(s: str) -> str {
+    js_literal(v_text(s)).replace("*/", "*\\u002f")
+}
+
+/// Detect two procedures shaping to the same stub identifier.
+fn stub_collision(r: Registry, shape: str) -> Option<str> {
+    let seen = Map.new<str, str>()
+    for name in r.order {
+        let shaped = match shape {
+            "camel" => camel_case(name),
+            "pascal" => pascal_case(name),
+            _ => snake_case(name),
+        }
+        let previous = seen.get_cloned(shaped)
+        if previous is .Some(other) {
+            return .Some(
+                "procedures ${other} and ${name} both shape to the stub identifier ${shaped}; rename one",
+            )
+        }
+        seen.insert(shaped.clone(), name.clone())
+    }
+    .None
 }
 
 // ---------- JavaScript stub ----------
+
+fn js_field_name(name: str) -> str {
+    // Bare only when a plain JS identifier; quoted otherwise, so a
+    // field name can never break out of the typedef.
+    let bare = name.len() > 0
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || b == 95 || b == 36 || (i > 0 && b >= 48 && b <= 57)
+        if !ok {
+            bare = false
+        }
+    }
+    if bare && name != "__proto__" {
+        name.clone()
+    } else {
+        quoted_comment(name)
+    }
+}
 
 fn js_type(schema: Schema) -> str {
     match schema {
         .Any => "*",
         .Bool => "boolean",
+        // number is only exact inside the JS safe-integer range; the
+        // client validates that at runtime. Use s_int64 (string)
+        // for the full i64 range.
         .Int { .. } => "number",
+        .Int64 { .. } => "string",
         .Float { .. } => "number",
         .Text { .. } => "string",
         .Enum(values) => {
@@ -169,7 +280,7 @@ fn js_type(schema: Schema) -> str {
                     if i > 0 {
                         out.push("|")
                     }
-                    out.push(quoted(values[i]))
+                    out.push(quoted_comment(values[i]))
                 }
                 out
             }
@@ -185,7 +296,7 @@ fn js_type(schema: Schema) -> str {
                         out.push(", ")
                     }
                     let f = fields[i]
-                    out.push(f.name)
+                    out.push(js_field_name(f.name))
                     if !f.required {
                         out.push("?")
                     }
@@ -198,29 +309,64 @@ fn js_type(schema: Schema) -> str {
         }
         .Optional(inner) => "(${js_type(inner.get())}|undefined)",
         .Nullable(inner) => "(${js_type(inner.get())}|null)",
+        .Custom { .. } => "*",
     }
 }
 
-/// Generate a JavaScript ES-module client for the registry, posting to
-/// "/rpc" by default.
-pub fn gen_js_client(r: Registry) -> str {
+fn js_schemas_value(r: Registry) -> Value {
+    let out = v_obj()
+    for name in r.order {
+        let proc = r.procs.get_cloned(name)
+        if proc is .Some(p) {
+            let entry = v_obj()
+            entry.set("input", schema_value(p.input))
+            entry.set("output", schema_value(p.output))
+            out.set(p.name, entry)
+        }
+    }
+    out
+}
+
+/// Generate a JavaScript ES-module client for the registry, posting
+/// to "/rpc" by default. Fails when two procedures shape to the same
+/// method or typedef name.
+pub fn gen_js_client(r: Registry) -> Result<str, RpcError> {
     gen_js_client_at(r, "/rpc")
 }
 
-/// Generate a JavaScript ES-module client posting to `url` by default;
-/// callers may still override it per client.
-pub fn gen_js_client_at(r: Registry, url: str) -> str {
+/// Generate a JavaScript ES-module client posting to `url` by
+/// default; callers may still override it per client.
+pub fn gen_js_client_at(r: Registry, url: str) -> Result<str, RpcError> {
+    if stub_collision(r, "camel") is .Some(problem) {
+        return .Err(err_bad_request(problem))
+    }
+    if stub_collision(r, "pascal") is .Some(problem) {
+        return .Err(err_bad_request(problem))
+    }
+    for name in r.order {
+        if camel_case(name) == "then" {
+            return .Err(err_bad_request(
+                "procedure ${name} would make the client a thenable; rename it",
+            ))
+        }
+    }
     let out = ""
     out.push("// Generated by bloodstack-rpc. Do not edit by hand;\n")
     out.push("// regenerate from the server registry after changing a schema.\n\n")
+    out.push("export const PROTOCOL_VERSION = ${protocol_version()};\n")
+    out.push("export const SCHEMA_HASH = ${quoted(r.schema_hash())};\n\n")
     out.push("export class RpcError extends Error {\n")
-    out.push("  constructor(code, message, details) {\n")
+    out.push("  constructor(code, message, details, extra) {\n")
     out.push("    super(message);\n")
     out.push("    this.name = \"RpcError\";\n")
     out.push("    this.code = code;\n")
     out.push("    this.details = details || [];\n")
+    out.push("    this.status = extra && extra.status ? extra.status : 0;\n")
+    out.push("    this.retryAfterMs = extra && extra.retryAfterMs ? extra.retryAfterMs : 0;\n")
     out.push("  }\n")
     out.push("}\n\n")
+    out.push(js_validator_source())
+    out.push("const SCHEMAS = ${js_literal(js_schemas_value(r))};\n\n")
     for name in r.order {
         let proc = r.procs.get_cloned(name)
         if proc is .Some(p) {
@@ -230,44 +376,215 @@ pub fn gen_js_client_at(r: Registry, url: str) -> str {
         }
     }
     out.push("\n/**\n")
-    out.push(" * @param {{url?: string, fetch?: Function, headers?: Object, csrfToken?: string, credentials?: string}} [options]\n")
+    out.push(" * @param {{url?: string, fetch?: Function, headers?: Object, csrfToken?: string, credentials?: string, timeoutMs?: number, validateInput?: boolean, validateOutput?: boolean, allowUnsafeIntegers?: boolean}} [options]\n")
     out.push(" * csrfToken is sent as x-csrf-token for cookie-authenticated servers;\n")
     out.push(" * content-type, x-bloodstack-rpc, and x-csrf-token cannot be overridden\n")
-    out.push(" * through headers. credentials defaults to \"same-origin\".\n")
+    out.push(" * through headers. credentials defaults to \"same-origin\". timeoutMs\n")
+    out.push(" * defaults to 30000 (0 disables). Input is validated against the schema\n")
+    out.push(" * before fetching unless validateInput is false; output validation is\n")
+    out.push(" * opt-in. Per call: method(params, {timeoutMs, signal, idempotencyKey, id}).\n")
     out.push(" */\n")
-    out.push("export function createClient(options) {\n")
-    out.push("  const opts = options || {};\n")
-    out.push("  const url = opts.url || ${quoted(url)};\n")
-    out.push("  const fetchImpl = opts.fetch || globalThis.fetch;\n")
-    out.push("  const headers = opts.headers || {};\n")
-    out.push("  async function call(method, params) {\n")
-    out.push("    const response = await fetchImpl(url, {\n")
-    out.push("      method: \"POST\",\n")
-    out.push("      credentials: opts.credentials || \"same-origin\",\n")
-    out.push("      headers: Object.assign({}, headers, { \"content-type\": \"application/json\", \"x-bloodstack-rpc\": \"1\" }, opts.csrfToken ? { \"x-csrf-token\": opts.csrfToken } : {}),\n")
-    out.push("      body: JSON.stringify({ method: method, params: params === undefined ? null : params }),\n")
-    out.push("    });\n")
-    out.push("    const envelope = await response.json();\n")
-    out.push("    if (envelope.ok) {\n")
-    out.push("      return envelope.result;\n")
-    out.push("    }\n")
-    out.push("    const error = envelope.error || {};\n")
-    out.push("    throw new RpcError(error.code || \"handler_error\", error.message || \"rpc call failed\", error.details);\n")
-    out.push("  }\n")
+    out.push(js_client_source(url))
     out.push("  return {\n")
     for name in r.order {
         let proc = r.procs.get_cloned(name)
         if proc is .Some(p) {
             let base = pascal_case(p.name)
-            if p.description.len() > 0 {
-                out.push("    // ${p.description}\n")
+            let description = comment_safe(p.description)
+            if description.len() > 0 {
+                out.push("    // ${description}\n")
+            }
+            if p.deprecated {
+                out.push("    // Deprecated: migrate to a newer procedure.\n")
             }
             out.push("    /** @param {${base}Input} params @returns {Promise<${base}Output>} */\n")
-            out.push("    ${camel_case(p.name)}: (params) => call(${quoted(p.name)}, params),\n")
+            out.push("    ${camel_case(p.name)}: (params, callOptions) => call(${quoted(p.name)}, params, callOptions),\n")
         }
     }
     out.push("  };\n")
     out.push("}\n")
+    .Ok(out)
+}
+
+fn js_validator_source() -> str {
+    let out = ""
+    out.push("function rpcCheckFinite(value, path, errors, depth) {\n")
+    out.push("  if (depth > 128) { errors.push(path + \": nested too deeply\"); return; }\n")
+    out.push("  if (typeof value === \"number\" && !Number.isFinite(value)) {\n")
+    out.push("    errors.push(path + \": non-finite floats are not valid here\");\n")
+    out.push("  } else if (Array.isArray(value)) {\n")
+    out.push("    value.forEach(function (item, i) { rpcCheckFinite(item, path + \"[\" + i + \"]\", errors, depth + 1); });\n")
+    out.push("  } else if (value !== null && typeof value === \"object\") {\n")
+    out.push("    Object.keys(value).forEach(function (k) { rpcCheckFinite(value[k], path + \".\" + k, errors, depth + 1); });\n")
+    out.push("  }\n")
+    out.push("}\n")
+    out.push("function rpcValidate(schema, value, path, errors, depth) {\n")
+    out.push("  if (errors.length >= 50 || depth > 128) { return; }\n")
+    out.push("  switch (schema.kind) {\n")
+    out.push("    case \"any\": case \"custom\": rpcCheckFinite(value, path, errors, depth); return;\n")
+    out.push("    case \"bool\": if (typeof value !== \"boolean\") { errors.push(path + \": expected bool\"); } return;\n")
+    out.push("    case \"int\":\n")
+    out.push("      if (!Number.isSafeInteger(value)) { errors.push(path + \": expected a safe integer (use int64 text beyond 9007199254740991)\"); return; }\n")
+    out.push("      if (schema.min !== undefined && value < schema.min) { errors.push(path + \": below the minimum\"); }\n")
+    out.push("      if (schema.max !== undefined && value > schema.max) { errors.push(path + \": above the maximum\"); }\n")
+    out.push("      return;\n")
+    out.push("    case \"int64\":\n")
+    out.push("      if (typeof value !== \"string\" || !/^-?(0|[1-9][0-9]*)$/.test(value) || value === \"-0\") { errors.push(path + \": expected canonical int64 text\"); return; }\n")
+    out.push("      if (schema.min !== undefined && BigInt(value) < BigInt(schema.min)) { errors.push(path + \": below the minimum\"); }\n")
+    out.push("      if (schema.max !== undefined && BigInt(value) > BigInt(schema.max)) { errors.push(path + \": above the maximum\"); }\n")
+    out.push("      return;\n")
+    out.push("    case \"float\":\n")
+    out.push("      if (typeof value !== \"number\" || !Number.isFinite(value)) { errors.push(path + \": expected a finite float\"); return; }\n")
+    out.push("      if (schema.min !== undefined && value < schema.min) { errors.push(path + \": below the minimum\"); }\n")
+    out.push("      if (schema.max !== undefined && value > schema.max) { errors.push(path + \": above the maximum\"); }\n")
+    out.push("      return;\n")
+    out.push("    case \"text\": {\n")
+    out.push("      if (typeof value !== \"string\") { errors.push(path + \": expected text\"); return; }\n")
+    out.push("      const n = Array.from(value).length;\n")
+    out.push("      if (schema.min_len !== undefined && n < schema.min_len) { errors.push(path + \": text is shorter than the minimum\"); }\n")
+    out.push("      if (schema.max_len !== undefined && n > schema.max_len) { errors.push(path + \": text is longer than the maximum\"); }\n")
+    out.push("      return;\n")
+    out.push("    }\n")
+    out.push("    case \"enum\": if (schema.values.indexOf(value) < 0) { errors.push(path + \": value is not one of the allowed values\"); } return;\n")
+    out.push("    case \"list\":\n")
+    out.push("      if (!Array.isArray(value)) { errors.push(path + \": expected list\"); return; }\n")
+    out.push("      if (schema.min_len !== undefined && value.length < schema.min_len) { errors.push(path + \": list is shorter than the minimum\"); }\n")
+    out.push("      if (schema.max_len !== undefined && value.length > schema.max_len) { errors.push(path + \": list is longer than the maximum\"); }\n")
+    out.push("      value.forEach(function (item, i) { rpcValidate(schema.items, item, path + \"[\" + i + \"]\", errors, depth + 1); });\n")
+    out.push("      return;\n")
+    out.push("    case \"object\": {\n")
+    out.push("      if (value === null || typeof value !== \"object\" || Array.isArray(value)) { errors.push(path + \": expected object\"); return; }\n")
+    out.push("      const declared = {};\n")
+    out.push("      schema.fields.forEach(function (f) {\n")
+    out.push("        declared[f.name] = true;\n")
+    out.push("        const present = Object.prototype.hasOwnProperty.call(value, f.name) && value[f.name] !== undefined;\n")
+    out.push("        if (!present) { if (f.required) { errors.push(path + \".\" + f.name + \": required field is absent\"); } }\n")
+    out.push("        else { rpcValidate(f.schema, value[f.name], path + \".\" + f.name, errors, depth + 1); }\n")
+    out.push("      });\n")
+    out.push("      if (schema.strict) { Object.keys(value).forEach(function (k) { if (!declared[k]) { errors.push(path + \": a field is not declared in the schema\"); } }); }\n")
+    out.push("      return;\n")
+    out.push("    }\n")
+    out.push("    case \"optional\": if (value !== undefined && value !== null) { rpcValidate(schema.inner, value, path, errors, depth + 1); } return;\n")
+    out.push("    case \"nullable\": if (value !== null) { rpcValidate(schema.inner, value, path, errors, depth + 1); } return;\n")
+    out.push("    default: errors.push(path + \": unknown schema kind\"); return;\n")
+    out.push("  }\n")
+    out.push("}\n")
+    out.push("function rpcUnsafeInParams(value, depth) {\n")
+    out.push("  if (depth > 128) { return true; }\n")
+    out.push("  if (typeof value === \"number\") { return Number.isInteger(value) && !Number.isSafeInteger(value); }\n")
+    out.push("  if (Array.isArray(value)) { return value.some(function (item) { return rpcUnsafeInParams(item, depth + 1); }); }\n")
+    out.push("  if (value !== null && typeof value === \"object\") { return Object.keys(value).some(function (k) { return rpcUnsafeInParams(value[k], depth + 1); }); }\n")
+    out.push("  return false;\n")
+    out.push("}\n")
+    out.push("function rpcUnsafeInText(text) {\n")
+    out.push("  let i = 0;\n")
+    out.push("  while (i < text.length) {\n")
+    out.push("    const c = text[i];\n")
+    out.push("    if (c === \"\\\"\") { i += 1; while (i < text.length && text[i] !== \"\\\"\") { if (text[i] === \"\\\\\") { i += 1; } i += 1; } i += 1; continue; }\n")
+    out.push("    if ((c >= \"0\" && c <= \"9\") || (c === \"-\" && text[i + 1] >= \"0\" && text[i + 1] <= \"9\")) {\n")
+    out.push("      const m = text.slice(i).match(/^-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?/);\n")
+    out.push("      if (m) {\n")
+    out.push("        const token = m[0];\n")
+    out.push("        if (token.indexOf(\".\") < 0 && token.indexOf(\"e\") < 0 && token.indexOf(\"E\") < 0) {\n")
+    out.push("          const n = BigInt(token);\n")
+    out.push("          if (n > 9007199254740991n || n < -9007199254740991n) { return true; }\n")
+    out.push("        }\n")
+    out.push("        i += token.length; continue;\n")
+    out.push("      }\n")
+    out.push("    }\n")
+    out.push("    i += 1;\n")
+    out.push("  }\n")
+    out.push("  return false;\n")
+    out.push("}\n\n")
+    out
+}
+
+fn js_client_source(url: str) -> str {
+    let out = ""
+    out.push("export function createClient(options) {\n")
+    out.push("  const opts = options || {};\n")
+    out.push("  const url = opts.url || ${quoted(url)};\n")
+    out.push("  const fetchImpl = opts.fetch || globalThis.fetch;\n")
+    out.push("  const defaultTimeoutMs = opts.timeoutMs === undefined ? 30000 : opts.timeoutMs;\n")
+    out.push("  if (typeof fetchImpl !== \"function\") { throw new RpcError(\"transport_error\", \"no fetch implementation available\"); }\n")
+    out.push("  if (typeof defaultTimeoutMs !== \"number\" || !Number.isFinite(defaultTimeoutMs) || defaultTimeoutMs < 0) { throw new RpcError(\"transport_error\", \"timeoutMs must be a finite number >= 0\"); }\n")
+    out.push("  let nextId = 0;\n")
+    out.push("  async function call(method, params, callOptions) {\n")
+    out.push("    const co = callOptions || {};\n")
+    out.push("    const timeoutMs = co.timeoutMs === undefined ? defaultTimeoutMs : co.timeoutMs;\n")
+    out.push("    if (typeof timeoutMs !== \"number\" || !Number.isFinite(timeoutMs) || timeoutMs < 0) { throw new RpcError(\"transport_error\", \"timeoutMs must be a finite number >= 0\"); }\n")
+    out.push("    if (co.idempotencyKey !== undefined && (typeof co.idempotencyKey !== \"string\" || !/^[A-Za-z0-9_.:-]{1,128}$/.test(co.idempotencyKey))) { throw new RpcError(\"bad_request\", \"idempotencyKey must be 1..128 chars of letters, digits, _ - . :\"); }\n")
+    out.push("    const id = co.id === undefined ? ++nextId : co.id;\n")
+    out.push("    if (!(Number.isSafeInteger(id) || (typeof id === \"string\" && id.length <= 128))) { throw new RpcError(\"bad_request\", \"id must be a safe integer or text of at most 128 chars\"); }\n")
+    out.push("    const bodyParams = params === undefined ? null : params;\n")
+    out.push("    const schema = SCHEMAS[method];\n")
+    out.push("    if (opts.validateInput !== false && schema) {\n")
+    out.push("      const errors = [];\n")
+    out.push("      rpcValidate(schema.input, bodyParams, \"$\", errors, 0);\n")
+    out.push("      if (errors.length > 0) { throw new RpcError(\"invalid_input\", \"input failed validation\", errors); }\n")
+    out.push("    }\n")
+    out.push("    if (!opts.allowUnsafeIntegers && rpcUnsafeInParams(bodyParams, 0)) { throw new RpcError(\"invalid_input\", \"params contain an integer beyond the JS safe range; use int64 text\"); }\n")
+    out.push("    const headers = {};\n")
+    out.push("    Object.keys(opts.headers || {}).forEach(function (k) {\n")
+    out.push("      const lower = k.toLowerCase();\n")
+    out.push("      if (lower !== \"content-type\" && lower !== \"x-csrf-token\" && lower !== \"x-bloodstack-rpc\") { headers[k] = opts.headers[k]; }\n")
+    out.push("    });\n")
+    out.push("    headers[\"content-type\"] = \"application/json\";\n")
+    out.push("    headers[\"x-bloodstack-rpc\"] = \"1\";\n")
+    out.push("    if (opts.csrfToken) { headers[\"x-csrf-token\"] = opts.csrfToken; }\n")
+    out.push("    const requestBody = { v: PROTOCOL_VERSION, method: method, params: bodyParams, id: id };\n")
+    out.push("    if (co.idempotencyKey !== undefined) { requestBody.idempotency_key = co.idempotencyKey; }\n")
+    out.push("    let bodyText;\n")
+    out.push("    try { bodyText = JSON.stringify(requestBody); } catch (e) { throw new RpcError(\"invalid_input\", \"params are not JSON-serializable\"); }\n")
+    out.push("    const controller = typeof AbortController !== \"undefined\" ? new AbortController() : null;\n")
+    out.push("    let timedOut = false;\n")
+    out.push("    let timer = null;\n")
+    out.push("    const onAbort = function () { if (controller) { controller.abort(); } };\n")
+    out.push("    if (co.signal) {\n")
+    out.push("      if (co.signal.aborted) { throw new RpcError(\"aborted\", \"the call was aborted\"); }\n")
+    out.push("      if (typeof co.signal.addEventListener === \"function\") { co.signal.addEventListener(\"abort\", onAbort, { once: true }); }\n")
+    out.push("    }\n")
+    out.push("    if (controller && timeoutMs > 0) { timer = setTimeout(function () { timedOut = true; controller.abort(); }, timeoutMs); }\n")
+    out.push("    let response;\n")
+    out.push("    let text;\n")
+    out.push("    try {\n")
+    out.push("      response = await fetchImpl(url, {\n")
+    out.push("        method: \"POST\",\n")
+    out.push("        credentials: opts.credentials || \"same-origin\",\n")
+    out.push("        headers: headers,\n")
+    out.push("        body: bodyText,\n")
+    out.push("        signal: controller ? controller.signal : co.signal,\n")
+    out.push("      });\n")
+    out.push("      text = await response.text();\n")
+    out.push("    } catch (e) {\n")
+    out.push("      if (timedOut) { throw new RpcError(\"timeout\", \"the call timed out after \" + timeoutMs + \" ms\"); }\n")
+    out.push("      if (co.signal && co.signal.aborted) { throw new RpcError(\"aborted\", \"the call was aborted\"); }\n")
+    out.push("      throw new RpcError(\"transport_error\", \"the request failed: \" + (e && e.message ? e.message : \"network error\"));\n")
+    out.push("    } finally {\n")
+    out.push("      if (timer !== null) { clearTimeout(timer); }\n")
+    out.push("      if (co.signal && typeof co.signal.removeEventListener === \"function\") { co.signal.removeEventListener(\"abort\", onAbort); }\n")
+    out.push("    }\n")
+    out.push("    const status = typeof response.status === \"number\" ? response.status : 0;\n")
+    out.push("    if (!opts.allowUnsafeIntegers && rpcUnsafeInText(text)) { throw new RpcError(\"transport_error\", \"the response contains an integer beyond the JS safe range; the server should use int64 text\", [], { status: status }); }\n")
+    out.push("    let envelope;\n")
+    out.push("    try { envelope = JSON.parse(text); } catch (e) { throw new RpcError(\"transport_error\", \"non-JSON response (HTTP \" + status + \")\", [], { status: status }); }\n")
+    out.push("    if (envelope === null || typeof envelope !== \"object\" || Array.isArray(envelope) || typeof envelope.ok !== \"boolean\") { throw new RpcError(\"transport_error\", \"malformed envelope (HTTP \" + status + \")\", [], { status: status }); }\n")
+    out.push("    if (envelope.v !== undefined && envelope.v !== PROTOCOL_VERSION) { throw new RpcError(\"version_unsupported\", \"the server speaks a different wire protocol version\", [], { status: status }); }\n")
+    out.push("    if (envelope.id !== undefined && envelope.id !== id) { throw new RpcError(\"transport_error\", \"the response id does not match the request id\", [], { status: status }); }\n")
+    out.push("    if (envelope.ok) {\n")
+    out.push("      if (status >= 400) { throw new RpcError(\"transport_error\", \"HTTP \" + status + \" with a success envelope\", [], { status: status }); }\n")
+    out.push("      if (!Object.prototype.hasOwnProperty.call(envelope, \"result\")) { throw new RpcError(\"transport_error\", \"the success envelope has no result\", [], { status: status }); }\n")
+    out.push("      if (opts.validateOutput === true && schema) {\n")
+    out.push("        const errors = [];\n")
+    out.push("        rpcValidate(schema.output, envelope.result, \"$\", errors, 0);\n")
+    out.push("        if (errors.length > 0) { throw new RpcError(\"invalid_output\", \"the response failed output validation\", errors, { status: status }); }\n")
+    out.push("      }\n")
+    out.push("      return envelope.result;\n")
+    out.push("    }\n")
+    out.push("    const error = envelope.error;\n")
+    out.push("    if (error === null || typeof error !== \"object\" || typeof error.code !== \"string\" || typeof error.message !== \"string\") { throw new RpcError(\"transport_error\", \"malformed error envelope (HTTP \" + status + \")\", [], { status: status }); }\n")
+    out.push("    throw new RpcError(error.code, error.message, Array.isArray(error.details) ? error.details : [], { status: status, retryAfterMs: typeof error.retry_after_ms === \"number\" ? error.retry_after_ms : 0 });\n")
+    out.push("  }\n")
     out
 }
 
@@ -275,7 +592,33 @@ pub fn gen_js_client_at(r: Registry, url: str) -> str {
 
 struct Gen {
     chunks: Vec<str>
-    emitted: Map<str, bool>
+    /// Struct/conversion hint -> fingerprint of the schema it was
+    /// emitted for. Reusing a hint for a different schema is an error,
+    /// never a silent reuse of the first shape.
+    emitted: Map<str, str>
+    error: Option<str>
+}
+
+fn gen_fail(mut g: Gen, message: str) {
+    if g.error is .None {
+        g.error = .Some(message.clone())
+    }
+}
+
+/// Record `key` for `schema`; false (and an error recorded) when the
+/// key was already used for a different schema.
+fn gen_claim(mut g: Gen, key: str, schema: Schema) -> bool {
+    let print = fingerprint(encode(schema_value(schema)))
+    let previous = g.emitted.get_cloned(key)
+    if previous is .Some(old) {
+        if old != print {
+            gen_fail(mut g, "generated identifier ${key} would be reused for two different schemas; rename a procedure or field")
+            return false
+        }
+        return false
+    }
+    g.emitted.insert(key.clone(), print)
+    true
 }
 
 /// The Blood type for a schema; `hint` names any struct it needs.
@@ -284,6 +627,7 @@ fn blood_type(mut g: Gen, schema: Schema, hint: str) -> str {
         .Any => "bloodstack_rpc.Value",
         .Bool => "bool",
         .Int { .. } => "i64",
+        .Int64 { .. } => "i64",
         .Float { .. } => "f64",
         .Text { .. } => "str",
         .Enum(_) => "str",
@@ -294,14 +638,24 @@ fn blood_type(mut g: Gen, schema: Schema, hint: str) -> str {
         }
         .Optional(inner) => "Option<${blood_type(mut g, inner.get(), hint)}>",
         .Nullable(inner) => "Option<${blood_type(mut g, inner.get(), hint)}>",
+        .Custom { .. } => "bloodstack_rpc.Value",
     }
 }
 
 fn emit_struct(mut g: Gen, fields: Vec<Field>, hint: str) {
-    if g.emitted.contains("struct:${hint}") {
+    let shape = Schema.Object { fields: fields.clone(), strict: true }
+    if !gen_claim(mut g, "struct:${hint}", shape) {
         return
     }
-    g.emitted.insert("struct:${hint}", true)
+    // Field identifier collisions are rejected at registration; this
+    // is the backstop so generation never emits duplicate fields.
+    for i in 0..fields.len() {
+        for k in i + 1..fields.len() {
+            if shaped_field_name(fields[k].name) == shaped_field_name(fields[i].name) {
+                gen_fail(mut g, "fields ${fields[i].name} and ${fields[k].name} collide in generated stubs")
+            }
+        }
+    }
     let out = "pub struct ${hint} {\n"
     if fields.len() == 0 {
         out.push("    pub unit: bool\n")
@@ -309,7 +663,7 @@ fn emit_struct(mut g: Gen, fields: Vec<Field>, hint: str) {
     for f in fields {
         let field_hint = "${hint}${pascal_case(f.name)}"
         let ty = blood_type(mut g, f.schema, field_hint)
-        out.push("    pub ${blood_field_name(f.name)}: ${ty}\n")
+        out.push("    pub ${shaped_field_name(f.name)}: ${ty}\n")
     }
     out.push("}\n")
     g.chunks.push(out)
@@ -321,9 +675,11 @@ fn to_value_expr(mut g: Gen, schema: Schema, expr: str, hint: str) -> str {
         .Any => "${expr}.clone()",
         .Bool => "bloodstack_rpc.v_bool(${expr})",
         .Int { .. } => "bloodstack_rpc.v_int(${expr})",
+        .Int64 { .. } => "prim_int64_to_value(${expr})",
         .Float { .. } => "bloodstack_rpc.v_float(${expr})",
         .Text { .. } => "bloodstack_rpc.v_text(${expr})",
         .Enum(_) => "bloodstack_rpc.v_text(${expr})",
+        .Custom { .. } => "${expr}.clone()",
         _ => {
             emit_to_value(mut g, schema, hint)
             "${snake_case(hint)}_to_value(${expr})"
@@ -336,9 +692,7 @@ fn from_value_expr(mut g: Gen, schema: Schema, expr: str, hint: str) -> str {
     match schema {
         .Any => ".Ok(${expr}.clone())",
         .Bool => "prim_from_bool(${expr})",
-        .Int { .. } => "prim_from_int(${expr})",
-        .Float { .. } => "prim_from_float(${expr})",
-        .Text { .. } => "prim_from_text(${expr})",
+        .Custom { .. } => ".Ok(${expr}.clone())",
         _ => {
             emit_from_value(mut g, schema, hint)
             "${snake_case(hint)}_from_value(${expr})"
@@ -347,11 +701,12 @@ fn from_value_expr(mut g: Gen, schema: Schema, expr: str, hint: str) -> str {
 }
 
 fn emit_to_value(mut g: Gen, schema: Schema, hint: str) {
-    let key = "to:${hint}"
-    if g.emitted.contains(key) {
+    if !gen_claim(mut g, "to:${hint}", schema) {
         return
     }
-    g.emitted.insert(key.clone(), true)
+    if !gen_claim(mut g, "fn:${snake_case(hint)}_to_value", schema) {
+        return
+    }
     let ty = blood_type(mut g, schema, hint)
     let fn_name = "${snake_case(hint)}_to_value"
     let out = "fn ${fn_name}(v: ${ty}) -> bloodstack_rpc.Value {\n"
@@ -368,7 +723,7 @@ fn emit_to_value(mut g: Gen, schema: Schema, hint: str) {
             out.push("    let obj = bloodstack_rpc.v_obj()\n")
             for f in fields {
                 let field_hint = "${hint}${pascal_case(f.name)}"
-                let access = "v.${blood_field_name(f.name)}"
+                let access = "v.${shaped_field_name(f.name)}"
                 match f.schema {
                     .Optional(inner) => {
                         let inner_expr = to_value_expr(mut g, inner.get(), "inner", field_hint)
@@ -408,15 +763,43 @@ fn emit_to_value(mut g: Gen, schema: Schema, hint: str) {
 }
 
 fn emit_from_value(mut g: Gen, schema: Schema, hint: str) {
-    let key = "from:${hint}"
-    if g.emitted.contains(key) {
+    if !gen_claim(mut g, "from:${hint}", schema) {
         return
     }
-    g.emitted.insert(key.clone(), true)
+    if !gen_claim(mut g, "fn:${snake_case(hint)}_from_value", schema) {
+        return
+    }
     let ty = blood_type(mut g, schema, hint)
     let fn_name = "${snake_case(hint)}_from_value"
     let out = "fn ${fn_name}(v: bloodstack_rpc.Value) -> Result<${ty}, bloodstack_rpc.RpcError> {\n"
     match schema {
+        .Bool => {
+            out.push("    prim_from_bool(v)\n")
+        }
+        .Int { min, max } => {
+            out.push("    prim_from_int_range(v, ${min ?? -9223372036854775807 - 1}, ${max ?? 9223372036854775807})\n")
+        }
+        .Int64 { min, max } => {
+            out.push("    prim_from_int64_range(v, ${min ?? -9223372036854775807 - 1}, ${max ?? 9223372036854775807})\n")
+        }
+        .Float { min, max } => {
+            let lo = match min {
+                .Some(x) => "${x}",
+                .None => "-1.7976931348623157e308",
+            }
+            let hi = match max {
+                .Some(x) => "${x}",
+                .None => "1.7976931348623157e308",
+            }
+            out.push("    prim_from_float_range(v, ${lo}, ${hi})\n")
+        }
+        .Text { min_len, max_len } => {
+            let hi = match max_len {
+                .Some(x) => "${x}",
+                .None => "1000000",
+            }
+            out.push("    prim_from_text_len(v, ${min_len}, ${hi})\n")
+        }
         .Enum(values) => {
             out.push("    let text = match prim_from_text(v) {\n")
             out.push("        .Ok(t) => t,\n")
@@ -432,15 +815,24 @@ fn emit_from_value(mut g: Gen, schema: Schema, hint: str) {
             out.push("        .Err(bloodstack_rpc.err_handler(\"value is not one of the allowed enum values\"))\n")
             out.push("    }\n")
         }
-        .List { items, .. } => {
+        .List { items, min_len, max_len } => {
             let item_ty = blood_type(mut g, items.get(), "${hint}Item")
             let item_expr = from_value_expr(mut g, items.get(), "item", "${hint}Item")
             out.push("    let items = v.as_list()\n")
             out.push("    if items is .None {\n")
             out.push("        return .Err(bloodstack_rpc.err_handler(\"expected a list in the response\"))\n")
             out.push("    }\n")
+            out.push("    let raw = items ?? Vec.new<bloodstack_rpc.Value>()\n")
+            out.push("    if raw.len() < ${min_len} {\n")
+            out.push("        return .Err(bloodstack_rpc.err_handler(\"list in the response is shorter than the minimum\"))\n")
+            out.push("    }\n")
+            if max_len is .Some(hi) {
+                out.push("    if raw.len() > ${hi} {\n")
+                out.push("        return .Err(bloodstack_rpc.err_handler(\"list in the response is longer than the maximum\"))\n")
+                out.push("    }\n")
+            }
             out.push("    let list = Vec.new<${item_ty}>()\n")
-            out.push("    for item in items ?? Vec.new<bloodstack_rpc.Value>() {\n")
+            out.push("    for item in raw {\n")
             out.push("        match ${item_expr} {\n")
             out.push("            .Ok(x) => list.push(x),\n")
             out.push("            .Err(e) => return .Err(e),\n")
@@ -448,13 +840,25 @@ fn emit_from_value(mut g: Gen, schema: Schema, hint: str) {
             out.push("    }\n")
             out.push("    .Ok(list)\n")
         }
-        .Object { fields, .. } => {
-            out.push("    if v.as_object() is .None {\n")
+        .Object { fields, strict } => {
+            out.push("    let obj = v.as_object()\n")
+            out.push("    if obj is .None {\n")
             out.push("        return .Err(bloodstack_rpc.err_handler(\"expected an object in the response\"))\n")
             out.push("    }\n")
+            if strict {
+                out.push("    let declared = Vec.new<str>()\n")
+                for f in fields {
+                    out.push("    declared.push(${quoted(f.name)})\n")
+                }
+                out.push("    for k in (obj ?? Map.new<str, bloodstack_rpc.Value>()).keys_view() {\n")
+                out.push("        if !declared.contains(k) {\n")
+                out.push("            return .Err(bloodstack_rpc.err_handler(\"an undeclared field is present in the response\"))\n")
+                out.push("        }\n")
+                out.push("    }\n")
+            }
             for f in fields {
                 let field_hint = "${hint}${pascal_case(f.name)}"
-                let var = "f_${blood_field_name(f.name)}"
+                let var = "f_${shaped_field_name(f.name)}"
                 match f.schema {
                     .Optional(inner) => {
                         let inner_expr = from_value_expr(mut g, inner.get(), "fv", field_hint)
@@ -473,7 +877,7 @@ fn emit_from_value(mut g: Gen, schema: Schema, hint: str) {
                     _ => {
                         let expr = from_value_expr(mut g, f.schema, "fv", field_hint)
                         out.push("    let ${var} = match v.get(${quoted(f.name)}) {\n")
-                        out.push("        .None => return .Err(bloodstack_rpc.err_handler(\"field '${f.name}' is absent in the response\")),\n")
+                        out.push("        .None => return .Err(bloodstack_rpc.err_handler(\"a required field is absent in the response\")),\n")
                         out.push("        .Some(fv) => match ${expr} {\n")
                         out.push("            .Ok(x) => x,\n")
                         out.push("            .Err(e) => return .Err(e),\n")
@@ -487,7 +891,7 @@ fn emit_from_value(mut g: Gen, schema: Schema, hint: str) {
                 out.push("        unit: true,\n")
             }
             for f in fields {
-                out.push("        ${blood_field_name(f.name)}: f_${blood_field_name(f.name)},\n")
+                out.push("        ${shaped_field_name(f.name)}: f_${shaped_field_name(f.name)},\n")
             }
             out.push("    })\n")
         }
@@ -514,21 +918,26 @@ fn emit_from_value(mut g: Gen, schema: Schema, hint: str) {
             out.push("    }\n")
         }
         _ => {
-            let expr = from_value_expr(mut g, schema, "v", hint)
-            out.push("    ${expr}\n")
+            out.push("    .Ok(v.clone())\n")
         }
     }
     out.push("}\n")
     g.chunks.push(out)
 }
 
-fn blood_prelude(namespace_name: str) -> str {
+fn blood_prelude(namespace_name: str, hash: str) -> str {
     let out = "// Generated by bloodstack-rpc. Do not edit by hand;\n"
     out.push("// regenerate from the server registry after changing a schema.\n")
     out.push("// The package using this file needs a dep on bloodstack_rpc.\n\n")
     out.push("namespace ${namespace_name}\n\n")
+    out.push("/// Wire protocol version this stub speaks.\n")
+    out.push("pub fn protocol_version() -> u64 { ${protocol_version()} }\n\n")
+    out.push("/// Schema hash of the registry this stub was generated from.\n")
+    out.push("/// Send it as schema_hash to detect a stale stub.\n")
+    out.push("pub fn schema_hash() -> str { ${quoted(hash)} }\n\n")
     out.push("/// The transport sends one request document and returns the\n")
-    out.push("/// envelope document: `fn(str) -> Result<str, str>`.\n")
+    out.push("/// envelope document: `fn(str) -> Result<str, str>`. It owns\n")
+    out.push("/// any timeout: the stub is synchronous and cannot interrupt it.\n")
     out.push("pub struct Client {\n")
     out.push("    pub transport: fn(str) -> Result<str, str>\n")
     out.push("}\n\n")
@@ -541,15 +950,45 @@ fn blood_prelude(namespace_name: str) -> str {
     out.push("        .None => .Err(bloodstack_rpc.err_handler(\"expected a bool in the response\")),\n")
     out.push("    }\n")
     out.push("}\n\n")
-    out.push("fn prim_from_int(v: bloodstack_rpc.Value) -> Result<i64, bloodstack_rpc.RpcError> {\n")
+    out.push("fn prim_from_int_range(v: bloodstack_rpc.Value, lo: i64, hi: i64) -> Result<i64, bloodstack_rpc.RpcError> {\n")
     out.push("    match v.as_int() {\n")
-    out.push("        .Some(n) => .Ok(n),\n")
+    out.push("        .Some(n) => {\n")
+    out.push("            if n < lo || n > hi {\n")
+    out.push("                .Err(bloodstack_rpc.err_handler(\"an int in the response is out of range\"))\n")
+    out.push("            } else {\n")
+    out.push("                .Ok(n)\n")
+    out.push("            }\n")
+    out.push("        }\n")
     out.push("        .None => .Err(bloodstack_rpc.err_handler(\"expected an int in the response\")),\n")
     out.push("    }\n")
     out.push("}\n\n")
-    out.push("fn prim_from_float(v: bloodstack_rpc.Value) -> Result<f64, bloodstack_rpc.RpcError> {\n")
+    out.push("fn prim_int64_to_value(n: i64) -> bloodstack_rpc.Value {\n")
+    out.push("    bloodstack_rpc.v_text(\"${"$"}{n}\")\n")
+    out.push("}\n\n")
+    out.push("fn prim_from_int64_range(v: bloodstack_rpc.Value, lo: i64, hi: i64) -> Result<i64, bloodstack_rpc.RpcError> {\n")
+    out.push("    match v.as_text() {\n")
+    out.push("        .Some(s) => match bloodstack_rpc.parse_int64_text(s) {\n")
+    out.push("            .Some(n) => {\n")
+    out.push("                if n < lo || n > hi {\n")
+    out.push("                    .Err(bloodstack_rpc.err_handler(\"an int64 in the response is out of range\"))\n")
+    out.push("                } else {\n")
+    out.push("                    .Ok(n)\n")
+    out.push("                }\n")
+    out.push("            }\n")
+    out.push("            .None => .Err(bloodstack_rpc.err_handler(\"expected canonical int64 text in the response\")),\n")
+    out.push("        }\n")
+    out.push("        .None => .Err(bloodstack_rpc.err_handler(\"expected int64 text in the response\")),\n")
+    out.push("    }\n")
+    out.push("}\n\n")
+    out.push("fn prim_from_float_range(v: bloodstack_rpc.Value, lo: f64, hi: f64) -> Result<f64, bloodstack_rpc.RpcError> {\n")
     out.push("    match v.as_float() {\n")
-    out.push("        .Some(x) => .Ok(x),\n")
+    out.push("        .Some(x) => {\n")
+    out.push("            if !bloodstack_rpc.float_is_finite(x) || x < lo || x > hi {\n")
+    out.push("                .Err(bloodstack_rpc.err_handler(\"a float in the response is non-finite or out of range\"))\n")
+    out.push("            } else {\n")
+    out.push("                .Ok(x)\n")
+    out.push("            }\n")
+    out.push("        }\n")
     out.push("        .None => .Err(bloodstack_rpc.err_handler(\"expected a float in the response\")),\n")
     out.push("    }\n")
     out.push("}\n\n")
@@ -559,8 +998,36 @@ fn blood_prelude(namespace_name: str) -> str {
     out.push("        .None => .Err(bloodstack_rpc.err_handler(\"expected text in the response\")),\n")
     out.push("    }\n")
     out.push("}\n\n")
+    out.push("fn prim_from_text_len(v: bloodstack_rpc.Value, min_len: u64, max_len: u64) -> Result<str, bloodstack_rpc.RpcError> {\n")
+    out.push("    match prim_from_text(v) {\n")
+    out.push("        .Ok(s) => {\n")
+    out.push("            let n: u64 = 0\n")
+    out.push("            for _c in s.chars() {\n")
+    out.push("                n = n + 1\n")
+    out.push("            }\n")
+    out.push("            if n < min_len || n > max_len {\n")
+    out.push("                .Err(bloodstack_rpc.err_handler(\"text in the response has an invalid length\"))\n")
+    out.push("            } else {\n")
+    out.push("                .Ok(s)\n")
+    out.push("            }\n")
+    out.push("        }\n")
+    out.push("        .Err(e) => .Err(e),\n")
+    out.push("    }\n")
+    out.push("}\n\n")
     out.push("fn envelope_result(env: bloodstack_rpc.Value) -> Result<bloodstack_rpc.Value, bloodstack_rpc.RpcError> {\n")
-    out.push("    if (env.get(\"ok\") ?? bloodstack_rpc.v_bool(false)).as_bool() ?? false {\n")
+    out.push("    let version = env.get(\"v\")\n")
+    out.push("    if version is .Some(vv) && (vv.as_int() ?? -1) != ${protocol_version()} {\n")
+    out.push("        return .Err(bloodstack_rpc.rpc_error(\"version_unsupported\", \"the server speaks a different wire protocol version\"))\n")
+    out.push("    }\n")
+    out.push("    let answer_id = env.get(\"id\")\n")
+    out.push("    if answer_id is .Some(av) && (av.as_int() ?? -1) != 1 {\n")
+    out.push("        return .Err(bloodstack_rpc.rpc_error(\"transport_error\", \"the response id does not match the request id\"))\n")
+    out.push("    }\n")
+    out.push("    let ok_value = env.get(\"ok\")\n")
+    out.push("    if ok_value is .None || (ok_value ?? bloodstack_rpc.v_bool(false)).as_bool() is .None {\n")
+    out.push("        return .Err(bloodstack_rpc.rpc_error(\"transport_error\", \"malformed envelope\"))\n")
+    out.push("    }\n")
+    out.push("    if (ok_value ?? bloodstack_rpc.v_bool(false)).as_bool() ?? false {\n")
     out.push("        .Ok(env.get(\"result\") ?? bloodstack_rpc.v_null())\n")
     out.push("    } else {\n")
     out.push("        let error = env.get(\"error\") ?? bloodstack_rpc.v_obj()\n")
@@ -576,9 +1043,43 @@ fn blood_prelude(namespace_name: str) -> str {
     out
 }
 
-/// Generate a typed Blood client for the registry in `namespace_name`.
-pub fn gen_blood_client(r: Registry, namespace_name: str) -> str {
-    let g = Gen { chunks: Vec.new<str>(), emitted: Map.new<str, bool>() }
+/// Generate a typed Blood client for the registry in
+/// `namespace_name`. Fails on an invalid namespace, stub identifier
+/// collisions, or a struct hint reused for different schemas. Each
+/// procedure gets `Client.<name>(c, input)` and
+/// `Client.<name>_with(c, input, idempotency_key)` (empty key for
+/// none; mutations only on the server).
+pub fn gen_blood_client(r: Registry, namespace_name: str) -> Result<str, RpcError> {
+    if !valid_namespace(namespace_name) {
+        return .Err(err_bad_request(
+            "invalid client namespace: use 1..=64 bytes of lowercase letters, digits, and '_', starting with a letter or '_'",
+        ))
+    }
+    if stub_collision(r, "snake") is .Some(problem) {
+        return .Err(err_bad_request(problem))
+    }
+    if stub_collision(r, "pascal") is .Some(problem) {
+        return .Err(err_bad_request(problem))
+    }
+    for name in r.order {
+        for other in r.order {
+            if other != name && snake_case(other) == "${snake_case(name)}_with" {
+                return .Err(err_bad_request(
+                    "procedures ${name} and ${other} collide in the Blood stub (_with form); rename one",
+                ))
+            }
+        }
+        if snake_case(name) == "new" {
+            return .Err(err_bad_request(
+                "procedure ${name} would collide with Client.new; rename it",
+            ))
+        }
+    }
+    let g = Gen {
+        chunks: Vec.new<str>(),
+        emitted: Map.new<str, str>(),
+        error: .None,
+    }
     let methods = Vec.new<str>()
     for name in r.order {
         let proc = r.procs.get_cloned(name)
@@ -590,19 +1091,35 @@ pub fn gen_blood_client(r: Registry, namespace_name: str) -> str {
             let output_ty = blood_type(mut g, p.output, output_hint)
             emit_to_value(mut g, p.input, input_hint)
             emit_from_value(mut g, p.output, output_hint)
+            let method = snake_case(p.name)
             let out = ""
-            if p.description.len() > 0 {
-                out.push("/// ${p.description}\n")
+            let description = comment_safe(p.description)
+            if description.len() > 0 {
+                out.push("/// ${description}\n")
             }
-            out.push("pub fn Client.${snake_case(p.name)}(c: Client, input: ${input_ty}) -> Result<${output_ty}, bloodstack_rpc.RpcError> {\n")
+            if p.deprecated {
+                out.push("/// Deprecated: migrate to a newer procedure.\n")
+            }
+            out.push("pub fn Client.${method}(c: Client, input: ${input_ty}) -> Result<${output_ty}, bloodstack_rpc.RpcError> {\n")
+            out.push("    Client.${method}_with(c, input, \"\")\n")
+            out.push("}\n\n")
+            out.push("pub fn Client.${method}_with(c: Client, input: ${input_ty}, idempotency_key: str) -> Result<${output_ty}, bloodstack_rpc.RpcError> {\n")
+            out.push("    if idempotency_key.len() > 0 && !bloodstack_rpc.valid_idempotency_key(idempotency_key) {\n")
+            out.push("        return .Err(bloodstack_rpc.err_bad_request(\"invalid idempotency key\"))\n")
+            out.push("    }\n")
             out.push("    let request = bloodstack_rpc.v_obj()\n")
+            out.push("    request.set(\"v\", bloodstack_rpc.v_int(${protocol_version()}))\n")
             out.push("    request.set(\"method\", bloodstack_rpc.v_text(${quoted(p.name)}))\n")
             out.push("    request.set(\"params\", ${snake_case(input_hint)}_to_value(input))\n")
+            out.push("    request.set(\"id\", bloodstack_rpc.v_int(1))\n")
+            out.push("    if idempotency_key.len() > 0 {\n")
+            out.push("        request.set(\"idempotency_key\", bloodstack_rpc.v_text(idempotency_key))\n")
+            out.push("    }\n")
             out.push("    let transport = c.transport\n")
             out.push("    match transport(bloodstack_rpc.encode(request)) {\n")
             out.push("        .Err(msg) => .Err(bloodstack_rpc.rpc_error(\"transport_error\", msg.clone())),\n")
             out.push("        .Ok(text) => match bloodstack_rpc.decode(text) {\n")
-            out.push("            .Err(msg) => .Err(bloodstack_rpc.err_bad_request(msg.clone())),\n")
+            out.push("            .Err(msg) => .Err(bloodstack_rpc.rpc_error(\"transport_error\", msg.clone())),\n")
             out.push("            .Ok(env) => match envelope_result(env) {\n")
             out.push("                .Ok(result) => ${snake_case(output_hint)}_from_value(result),\n")
             out.push("                .Err(e) => .Err(e),\n")
@@ -613,7 +1130,10 @@ pub fn gen_blood_client(r: Registry, namespace_name: str) -> str {
             methods.push(out)
         }
     }
-    let result = blood_prelude(namespace_name)
+    if g.error is .Some(problem) {
+        return .Err(err_bad_request(problem))
+    }
+    let result = blood_prelude(namespace_name, r.schema_hash())
     for chunk in g.chunks {
         result.push(chunk)
         result.push("\n")
@@ -622,5 +1142,5 @@ pub fn gen_blood_client(r: Registry, namespace_name: str) -> str {
         result.push(method)
         result.push("\n")
     }
-    result
+    .Ok(result)
 }

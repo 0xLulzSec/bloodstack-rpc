@@ -12,6 +12,16 @@ fn must_decode(text: str) -> Value {
     }
 }
 
+fn must_gen(result: Result<str, RpcError>) -> str {
+    match result {
+        .Ok(text) => text.clone(),
+        .Err(e) => {
+            assert false
+            e.message.clone()
+        }
+    }
+}
+
 fn errors_of(schema: Schema, value: Value) -> Vec<str> {
     match validate(schema, value) {
         .Ok(_) => Vec.new<str>(),
@@ -107,11 +117,23 @@ test "json scalars" {
     assert must_decode("  [ 1 , 2 ]  ").len() == 2
 }
 
-test "json big integer becomes float" {
-    let v = must_decode("99999999999999999999999")
-    assert v.kind() == "float"
+test "json big integer is rejected, not rounded" {
+    match decode("99999999999999999999999") {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("out of i64 range"),
+    }
+    match decode("-9223372036854775809") {
+        .Ok(_) => assert false,
+        .Err(_) => {},
+    }
+    match decode("1e999") {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("out of range"),
+    }
     let w = must_decode("9223372036854775807")
     assert (w.as_int() ?? 0) == 9223372036854775807
+    let neg = must_decode("-9223372036854775808")
+    assert (neg.as_int() ?? 0) == -9223372036854775807 - 1
 }
 
 test "json string escapes" {
@@ -129,10 +151,16 @@ test "json unicode and surrogate pairs" {
     assert encode(v) == "\"café 😀\""
 }
 
-test "json duplicate keys keep last" {
-    let v = must_decode("{\"a\":1,\"a\":2}")
-    assert ((v.get("a") ?? v_int(0)).as_int() ?? 0) == 2
-    assert v.len() == 1
+test "json duplicate keys are rejected" {
+    match decode("{\"a\":1,\"a\":2}") {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("duplicate object key"),
+    }
+    // The classic smuggling shape: two methods, read two ways.
+    match decode("{\"method\":\"echo\",\"method\":\"secret\"}") {
+        .Ok(_) => assert false,
+        .Err(_) => {},
+    }
 }
 
 test "json decode errors" {
@@ -248,7 +276,10 @@ test "schema enum" {
     let mode = s_enum(["demo", "live"])
     assert is_valid(mode, v_text("live"))
     let problems = errors_of(mode, v_text("test"))
-    assert any_error_contains(problems, "not one of the allowed values (demo, live)")
+    assert any_error_contains(problems, "not one of the allowed values")
+    // Neither the caller's value nor the allowed set is echoed.
+    assert !any_error_contains(problems, "demo")
+    assert !any_error_contains(problems, "test")
     assert !is_valid(mode, v_int(1))
 }
 
@@ -270,7 +301,11 @@ test "schema object fields" {
         opt_field("nick", s_text()),
     ])
     assert is_valid(user, must_decode("{\"name\":\"Ana\",\"age\":30}"))
-    assert is_valid(user, must_decode("{\"name\":\"Ana\",\"age\":30,\"nick\":null,\"extra\":1}"))
+    assert is_valid(user, must_decode("{\"name\":\"Ana\",\"age\":30,\"nick\":null}"))
+    // Strict by default: an undeclared field is rejected.
+    assert !is_valid(user, must_decode("{\"name\":\"Ana\",\"age\":30,\"extra\":1}"))
+    let open_user = s_object_open([field("name", s_text())])
+    assert is_valid(open_user, must_decode("{\"name\":\"Ana\",\"extra\":1}"))
     let problems = errors_of(user, must_decode("{\"age\":-2}"))
     assert problems.len() == 2
     assert any_error_contains(problems, "$.name: required field is absent")
@@ -281,7 +316,8 @@ test "schema strict object" {
     let point = s_object_strict([field("x", s_int()), field("y", s_int())])
     assert is_valid(point, must_decode("{\"x\":1,\"y\":2}"))
     let problems = errors_of(point, must_decode("{\"x\":1,\"y\":2,\"z\":3}"))
-    assert any_error_contains(problems, "$.z: field is not declared")
+    assert any_error_contains(problems, "$: a field is not declared")
+    assert !any_error_contains(problems, "$.z")
 }
 
 test "schema nested paths" {
@@ -340,7 +376,7 @@ test "call success and not found" {
     let env = r.call("echo", v_int(41), anon())
     assert env.ok
     assert (env.result.as_int() ?? 0) == 41
-    assert env.to_json() == "{\"ok\":true,\"result\":41}"
+    assert env.to_json() == "{\"v\":1,\"ok\":true,\"result\":41}"
     let absent = r.call("nope", v_null(), anon())
     assert !absent.ok
     assert (absent.error ?? err_handler("x")).code == "not_found"
@@ -371,11 +407,15 @@ test "call handler error passes through" {
     assert err.message == "slow down"
 }
 
-test "call invalid output is caught" {
+test "call invalid output is masked as internal" {
     let r = test_registry()
     let env = r.call("broken", v_null(), anon())
     assert !env.ok
-    assert (env.error ?? err_handler("x")).code == "invalid_output"
+    let err = env.error ?? err_handler("x")
+    assert err.code == "internal"
+    assert err.message == "internal error"
+    assert err.details.len() == 0
+    assert !env.to_json().contains("broken")
 }
 
 test "auth requirements" {
@@ -434,13 +474,13 @@ test "handle request with id" {
         "{\"method\":\"echo\",\"params\":{\"x\":1},\"id\":\"req-9\"}",
         anon(),
     )
-    assert answer == "{\"ok\":true,\"result\":{\"x\":1},\"id\":\"req-9\"}"
+    assert answer == "{\"v\":1,\"ok\":true,\"result\":{\"x\":1},\"id\":\"req-9\"}"
 }
 
 test "handle defaults params to null" {
     let r = test_registry()
     let answer = r.handle("{\"method\":\"echo\"}", anon())
-    assert answer == "{\"ok\":true,\"result\":null}"
+    assert answer == "{\"v\":1,\"ok\":true,\"result\":null}"
 }
 
 test "handle bad requests" {
@@ -467,7 +507,7 @@ test "handle batch" {
 
 test "call json" {
     let r = test_registry()
-    assert r.call_json("echo", "[1,2]", anon()) == "{\"ok\":true,\"result\":[1,2]}"
+    assert r.call_json("echo", "[1,2]", anon()) == "{\"v\":1,\"ok\":true,\"result\":[1,2]}"
     assert r.call_json("echo", "[1,", anon()).contains("bad_request")
 }
 
@@ -507,10 +547,10 @@ fn codegen_registry() -> Registry {
 }
 
 test "js client generation" {
-    let js = gen_js_client(codegen_registry())
+    let js = must_gen(gen_js_client(codegen_registry()))
     assert js.contains("export class RpcError extends Error")
     assert js.contains("export function createClient(options)")
-    assert js.contains("usersCreate: (params) => call(\"users.create\", params)")
+    assert js.contains("usersCreate: (params, callOptions) => call(\"users.create\", params, callOptions)")
     assert js.contains("@typedef {{name: string, age: number")
     assert js.contains("tags?: (Array<string>|undefined)")
     assert js.contains("mode: \"demo\"|\"live\"")
@@ -518,12 +558,12 @@ test "js client generation" {
     assert js.contains("friends: Array<{name: string}>")
     assert js.contains("const url = opts.url || \"/rpc\";")
     assert js.contains("// Create a user.")
-    let custom = gen_js_client_at(codegen_registry(), "https://example.test/api")
+    let custom = must_gen(gen_js_client_at(codegen_registry(), "https://example.test/api"))
     assert custom.contains("\"https://example.test/api\"")
 }
 
 test "blood client generation" {
-    let src = gen_blood_client(codegen_registry(), "my_client")
+    let src = must_gen(gen_blood_client(codegen_registry(), "my_client"))
     assert src.contains("namespace my_client")
     assert src.contains("pub transport: fn(str) -> Result<str, str>")
     assert src.contains("pub struct UsersCreateInput {")
@@ -543,7 +583,8 @@ test "blood client generation" {
 // ---------- secure defaults: auth ----------
 
 fn code_of(env: Envelope) -> str {
-    ((env.error ?? err_handler("x")).code).clone()
+    let e = env.error ?? err_handler("x")
+    e.code.clone()
 }
 
 test "procedures deny anonymous by default" {
@@ -724,7 +765,7 @@ test "validation details are capped" {
     for _i in 0..100 {
         items.push(v_int(1))
     }
-    match validate_capped(s_list(s_text()), v_list(items.clone()), 5) {
+    match validate_capped(s_list(s_text()), v_list(items), 5) {
         .Ok(_) => assert false,
         .Err(problems) => {
             assert problems.len() == 6
@@ -734,7 +775,9 @@ test "validation details are capped" {
     // Through dispatch, with the registry cap.
     let r = Registry.new()
     let _a = r.add_public("tags", s_list(s_text()), s_any(), echo_handler)
-    match r.set_limits(small_limits()) {
+    let lim = small_limits()
+    lim.max_value_nodes = 100000
+    match r.set_limits(lim) {
         .Ok(_) => {},
         .Err(_) => assert false,
     }
@@ -746,7 +789,7 @@ test "validation details are capped" {
     for _i in 0..100 {
         long_value.push("z")
     }
-    let problems = errors_of(s_enum(["demo"]), v_text(long_value.clone()))
+    let problems = errors_of(s_enum(["demo"]), v_text(long_value))
     assert !any_error_contains(problems, long_value)
 }
 
@@ -771,7 +814,7 @@ test "input and output size limits" {
         long_text.push("x")
     }
     assert code_of(r.call("echo", v_text(long_text), anon())) == "bad_request"
-    assert code_of(r.call("big", v_null(), anon())) == "invalid_output"
+    assert code_of(r.call("big", v_null(), anon())) == "internal"
     assert r.call("echo", v_int(1), anon()).ok
 }
 
@@ -861,16 +904,16 @@ test "http method and content type rules" {
     // Classic CSRF shape: cross-site simple request, text/plain.
     let simple = r.handle_http(
         http_request("POST", "text/plain", "{\"method\":\"transfer\",\"params\":{}}"),
-        anon(), bearer.clone(), 1000,
+        anon(), bearer, 1000,
     )
     assert simple.status == 415
     assert simple.body.contains("unsupported_media_type")
     // Mutation over GET, batch over GET, and other verbs are refused.
-    assert r.handle_http(http_request("GET", "", "{\"method\":\"transfer\"}"), anon(), bearer.clone(), 1000).status == 405
-    assert r.handle_http(http_request("GET", "", "[{\"method\":\"ping\"}]"), anon(), bearer.clone(), 1000).status == 405
-    assert r.handle_http(http_request("PUT", "application/json", "{\"method\":\"ping\"}"), anon(), bearer.clone(), 1000).status == 405
+    assert r.handle_http(http_request("GET", "", "{\"method\":\"transfer\"}"), anon(), bearer, 1000).status == 405
+    assert r.handle_http(http_request("GET", "", "[{\"method\":\"ping\"}]"), anon(), bearer, 1000).status == 405
+    assert r.handle_http(http_request("PUT", "application/json", "{\"method\":\"ping\"}"), anon(), bearer, 1000).status == 405
     // Query over GET works; charset parameters and case are accepted.
-    assert r.handle_http(http_request("GET", "", "{\"method\":\"ping\",\"params\":1}"), anon(), bearer.clone(), 1000).status == 200
+    assert r.handle_http(http_request("GET", "", "{\"method\":\"ping\",\"params\":1}"), anon(), bearer, 1000).status == 200
     let charset = r.handle_http(
         http_request("POST", "Application/JSON; charset=utf-8", "{\"method\":\"transfer\",\"params\":1}"),
         anon(), bearer, 1000,
@@ -883,17 +926,20 @@ test "http csrf proofs for cookie auth" {
     let cookie = http_policy_cookie(["https://app.example.com"])
     let body = "{\"method\":\"transfer\",\"params\":1}"
     // No proof at all.
-    let bare = r.handle_http(post_json(body), anon(), cookie.clone(), 1000)
+    let bare = r.handle_http(post_json(body), anon(), cookie, 1000)
     assert bare.status == 403
     assert bare.body.contains("csrf_failed")
     // Foreign origin and cross-site fetch metadata do not prove intent.
-    assert r.handle_http(post_json(body).with_origin("https://evil.example"), anon(), cookie.clone(), 1000).status == 403
-    assert r.handle_http(post_json(body).with_sec_fetch_site("cross-site"), anon(), cookie.clone(), 1000).status == 403
-    assert r.handle_http(post_json(body).with_origin("null"), anon(), cookie.clone(), 1000).status == 403
+    assert r.handle_http(post_json(body).with_origin("https://evil.example"), anon(), cookie, 1000).status == 403
+    assert r.handle_http(post_json(body).with_sec_fetch_site("cross-site"), anon(), cookie, 1000).status == 403
+    assert r.handle_http(post_json(body).with_origin("null"), anon(), cookie, 1000).status == 403
     // Each accepted proof on its own.
-    assert r.handle_http(post_json(body).with_origin("https://app.example.com"), anon(), cookie.clone(), 1000).status == 200
-    assert r.handle_http(post_json(body).with_sec_fetch_site("same-origin"), anon(), cookie.clone(), 1000).status == 200
-    assert r.handle_http(post_json(body).with_header("X-Bloodstack-Rpc", "1"), anon(), cookie.clone(), 1000).status == 200
+    assert r.handle_http(post_json(body).with_origin("https://app.example.com"), anon(), cookie, 1000).status == 200
+    assert r.handle_http(post_json(body).with_sec_fetch_site("same-origin"), anon(), cookie, 1000).status == 200
+    assert r.handle_http(post_json(body).with_header("X-Bloodstack-Rpc", "1"), anon(), cookie, 1000).status == 200
+    // Batches and unknown names count as mutations for CSRF.
+    assert r.handle_http(post_json("[{\"method\":\"ping\"}]"), anon(), cookie, 1000).status == 403
+    assert r.handle_http(post_json("{\"method\":\"nope\"}"), anon(), cookie, 1000).status == 403
     // Queries do not need a CSRF proof.
     assert r.handle_http(http_request("GET", "", "{\"method\":\"ping\",\"params\":1}"), anon(), cookie, 1000).status == 200
 }
@@ -903,10 +949,10 @@ test "http csrf token is mandatory when configured" {
     let cookie = http_policy_cookie(["https://app.example.com"]).with_csrf_token("s3cret-token")
     let body = "{\"method\":\"transfer\",\"params\":1}"
     // Allowlisted origin alone no longer suffices.
-    assert r.handle_http(post_json(body).with_origin("https://app.example.com"), anon(), cookie.clone(), 1000).status == 403
+    assert r.handle_http(post_json(body).with_origin("https://app.example.com"), anon(), cookie, 1000).status == 403
     // Wrong and missing tokens fail; the right token passes.
-    assert r.handle_http(post_json(body).with_header("x-csrf-token", "wrong-token!"), anon(), cookie.clone(), 1000).status == 403
-    assert r.handle_http(post_json(body), anon(), cookie.clone(), 1000).status == 403
+    assert r.handle_http(post_json(body).with_header("x-csrf-token", "wrong-token!"), anon(), cookie, 1000).status == 403
+    assert r.handle_http(post_json(body), anon(), cookie, 1000).status == 403
     assert r.handle_http(post_json(body).with_header("x-csrf-token", "s3cret-token"), anon(), cookie, 1000).status == 200
     // An empty configured token fails closed.
     let broken = http_policy_cookie([]).with_csrf_token("")
@@ -916,9 +962,9 @@ test "http csrf token is mandatory when configured" {
 test "http status mapping and rate limit response" {
     let r = http_registry()
     let bearer = http_policy_bearer()
-    assert r.handle_http(post_json("{\"method\":\"whoami\",\"params\":{}}"), anon(), bearer.clone(), 1000).status == 401
-    assert r.handle_http(post_json("{\"method\":\"nope\"}"), anon(), bearer.clone(), 1000).status == 404
-    assert r.handle_http(post_json("not json"), anon(), bearer.clone(), 1000).status == 400
+    assert r.handle_http(post_json("{\"method\":\"whoami\",\"params\":{}}"), anon(), bearer, 1000).status == 401
+    assert r.handle_http(post_json("{\"method\":\"nope\"}"), anon(), bearer, 1000).status == 404
+    assert r.handle_http(post_json("not json"), anon(), bearer, 1000).status == 400
     let lim = Limits.default()
     lim.max_body_bytes = 32
     lim.rate_max_cost = 1
@@ -926,19 +972,953 @@ test "http status mapping and rate limit response" {
         .Ok(_) => {},
         .Err(_) => assert false,
     }
-    assert r.handle_http(post_json("{\"method\":\"ping\",\"params\":\"aaaaaaaaaaaaaaaa\"}"), anon(), bearer.clone(), 1000).status == 413
-    assert r.handle_http(post_json("{\"method\":\"ping\"}"), anon(), bearer.clone(), 1000).status == 200
-    let limited = r.handle_http(post_json("{\"method\":\"ping\"}"), anon(), bearer, 1000)
+    assert r.handle_http(post_json("{\"method\":\"ping\",\"params\":\"aaaaaaaaaaaaaaaa\"}"), anon(), bearer, 1000).status == 413
+    assert r.handle_http(post_json("{\"method\":\"ping\"}"), anon(), bearer, 61000).status == 200
+    let limited = r.handle_http(post_json("{\"method\":\"ping\"}"), anon(), bearer, 61000)
     assert limited.status == 429
     assert limited.retry_after_seconds > 0
     assert limited.body.contains("rate_limited")
 }
 
 test "js client sends csrf proof and protects headers" {
-    let js = gen_js_client(codegen_registry())
+    let js = must_gen(gen_js_client(codegen_registry()))
     assert js.contains("csrfToken")
-    assert js.contains("\"x-csrf-token\": opts.csrfToken")
-    assert js.contains("\"x-bloodstack-rpc\": \"1\"")
-    assert js.contains("Object.assign({}, headers, { \"content-type\": \"application/json\"")
+    assert js.contains("headers[\"x-csrf-token\"] = opts.csrfToken")
+    assert js.contains("headers[\"x-bloodstack-rpc\"] = \"1\"")
+    assert js.contains("lower !== \"content-type\"")
+    assert js.contains("headers[\"content-type\"] = \"application/json\"")
     assert js.contains("credentials: opts.credentials || \"same-origin\"")
+}
+
+test "ctx builders do not mutate the original" {
+    let base = Ctx.user("ana", ["admin"])
+    let stamped = base.with_meta("locale", "id").with_now_ms(1000)
+    assert base.meta.get_cloned("locale") is .None
+    assert base.now_ms is .None
+    assert (stamped.meta.get_cloned("locale") ?? "") == "id"
+    let lim = Limits.default()
+    lim.max_body_bytes = 999999999
+    let r = test_registry()
+    match r.set_limits(lim) {
+        .Ok(_) => assert false,
+        .Err(_) => {},
+    }
+}
+
+// ---------- error leakage (#4) ----------
+
+fn secret_handler(_input: Value, _ctx: Ctx) -> Result<Value, RpcError> {
+    .Err(err_internal("db password hunter2 at /srv/private/app.db"))
+}
+
+fn spoof_handler(_input: Value, _ctx: Ctx) -> Result<Value, RpcError> {
+    .Err(rpc_error("unauthorized", "please log in again"))
+}
+
+fn bad_code_handler(_input: Value, _ctx: Ctx) -> Result<Value, RpcError> {
+    .Err(rpc_error("Bad Code!", "domain failure"))
+}
+
+fn extra_output_handler(_input: Value, _ctx: Ctx) -> Result<Value, RpcError> {
+    let out = v_obj()
+    out.set("principal", v_text("ana"))
+    out.set("password_hash", v_text("argon2-secret"))
+    .Ok(out)
+}
+
+test "internal errors are masked and reserved codes cannot be spoofed" {
+    let r = Registry.new()
+    let _a = r.add_public("secret.fail", s_any(), s_any(), secret_handler)
+    let _b = r.add_public("spoof", s_any(), s_any(), spoof_handler)
+    let _c = r.add_public("badcode", s_any(), s_any(), bad_code_handler)
+    let masked = r.call("secret.fail", v_null(), anon())
+    assert code_of(masked) == "internal"
+    assert !masked.to_json().contains("hunter2")
+    assert !masked.to_json().contains("/srv")
+    let spoofed = r.call("spoof", v_null(), anon())
+    assert code_of(spoofed) == "handler_error"
+    assert code_of(r.call("badcode", v_null(), anon())) == "handler_error"
+    // Probing names are never echoed.
+    let probed = r.call("admin.delete_everything", v_null(), anon())
+    assert code_of(probed) == "not_found"
+    assert !probed.to_json().contains("delete_everything")
+}
+
+// ---------- strict objects by default (#6) ----------
+
+test "strict input rejects extras and open output is pruned" {
+    let r = Registry.new()
+    let _a = r.register(procedure(
+        "profile.update",
+        s_object([field("name", s_text())]),
+        s_object([field("principal", s_text())]),
+        extra_output_handler,
+    ).public())
+    let _b = r.register(procedure(
+        "profile.open",
+        s_object_open([field("name", s_text())]),
+        s_object_open([field("principal", s_text())]),
+        extra_output_handler,
+    ).public())
+    // Mass-assignment attempt: undeclared is_admin never reaches the handler.
+    let attack = r.call("profile.update", must_decode("{\"name\":\"ana\",\"is_admin\":true}"), anon())
+    assert code_of(attack) == "invalid_input"
+    assert !attack.to_json().contains("is_admin")
+    // Strict output: the extra internal field fails the whole call closed.
+    let strict_out = r.call("profile.update", must_decode("{\"name\":\"ana\"}"), anon())
+    assert code_of(strict_out) == "internal"
+    assert !strict_out.to_json().contains("password_hash")
+    // Explicitly open output: extras are pruned, never sent.
+    let open_out = r.call("profile.open", must_decode("{\"name\":\"ana\",\"anything\":1}"), anon())
+    assert open_out.ok
+    assert !open_out.to_json().contains("password_hash")
+    assert open_out.to_json().contains("ana")
+}
+
+// ---------- versioning (#7) ----------
+
+test "wire version, unknown fields, and schema hash are enforced" {
+    let r = test_registry()
+    assert r.handle("{\"v\":1,\"method\":\"echo\",\"params\":1}", anon()).contains("\"ok\":true")
+    let future = r.handle("{\"v\":2,\"method\":\"echo\",\"params\":1,\"id\":9}", anon())
+    assert future.contains("\"code\":\"version_unsupported\"")
+    assert future.contains("\"id\":9")
+    assert r.handle("{\"v\":\"1\",\"method\":\"echo\"}", anon())
+        .contains("\"code\":\"version_unsupported\"")
+    assert r.handle("{\"method\":\"echo\",\"params\":1,\"trace\":true}", anon())
+        .contains("\"code\":\"bad_request\"")
+    let hash = r.schema_hash()
+    let good = "{\"v\":1,\"method\":\"echo\",\"params\":1,\"schema_hash\":\"${hash}\"}"
+    assert r.handle(good, anon()).contains("\"ok\":true")
+    assert r.handle("{\"method\":\"echo\",\"schema_hash\":\"stale-stub\"}", anon())
+        .contains("\"code\":\"version_unsupported\"")
+    // A batch item with a bad version fails per item, not the batch.
+    let batch = must_decode(r.handle(
+        "[{\"method\":\"echo\",\"params\":1},{\"v\":99,\"method\":\"echo\",\"params\":2}]",
+        anon(),
+    ))
+    assert batch.len() == 2
+    assert ((batch.at(0) ?? v_null()).get("ok") ?? v_bool(false)).as_bool() ?? false
+    assert !(((batch.at(1) ?? v_null()).get("ok") ?? v_bool(true)).as_bool() ?? true)
+    // The hash changes when the surface changes.
+    let r2 = Registry.new()
+    let _a = r2.add_public("echo", s_any(), s_any(), echo_handler)
+    assert r2.schema_hash() != hash
+    assert r2.schema_hash() == r2.schema_hash()
+}
+
+test "procedure version and deprecation are described and stubbed" {
+    let r = Registry.new()
+    let _a = r.register(procedure("old.thing", s_any(), s_any(), echo_handler)
+        .public().version(3).deprecated())
+    let described = match r.describe(user_ctx("root", ["admin"])) {
+        .Ok(v) => encode(v),
+        .Err(_) => "",
+    }
+    assert described.contains("\"version\":3")
+    assert described.contains("\"deprecated\":true")
+    assert described.contains("\"schema_hash\"")
+    assert described.contains("\"v\":1")
+    let js = must_gen(gen_js_client(r))
+    assert js.contains("Deprecated")
+    assert js.contains("SCHEMA_HASH")
+    assert js.contains("PROTOCOL_VERSION = 1")
+    let src = must_gen(gen_blood_client(r, "versioned_client"))
+    assert src.contains("pub fn schema_hash() -> str")
+    assert src.contains("Deprecated")
+    match r.register(procedure("bad.ver", s_any(), s_any(), echo_handler).version(0)) {
+        .Ok(_) => assert false,
+        .Err(_) => {},
+    }
+}
+
+// ---------- codegen injection and collisions (#9) ----------
+
+test "codegen descriptions cannot escape their comment" {
+    let r = Registry.new()
+    let _a = r.register(procedure("safe", s_any(), s_any(), echo_handler)
+        .public().describe("line one\nevil(); // injected\r\nmore"))
+    let js = must_gen(gen_js_client(r))
+    assert !js.contains("\nevil();")
+    assert js.contains("// line one evil();")
+    let src = must_gen(gen_blood_client(r, "safe_client"))
+    assert !src.contains("\nevil();")
+    assert src.contains("/// line one evil();")
+}
+
+test "codegen rejects bad namespaces and identifier collisions" {
+    let r = test_registry()
+    match gen_blood_client(r, "x; evil") {
+        .Ok(_) => assert false,
+        .Err(_) => {},
+    }
+    match gen_blood_client(r, "9lives") {
+        .Ok(_) => assert false,
+        .Err(_) => {},
+    }
+    match gen_blood_client(r, "bloodstack_rpc") {
+        .Ok(_) => assert false,
+        .Err(_) => {},
+    }
+    let colliding = Registry.new()
+    let _a = colliding.add_public("a.b", s_any(), s_any(), echo_handler)
+    let _b = colliding.add_public("a_b", s_any(), s_any(), echo_handler)
+    match gen_js_client(colliding) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message.contains("collide") || e.message.contains("shape"),
+    }
+    match gen_blood_client(colliding, "colliding_client") {
+        .Ok(_) => assert false,
+        .Err(_) => {},
+    }
+    // Reserved procedure names never register.
+    for bad in ["__proto__", "constructor", "prototype", "a..b", "9abc", "trail-", "-lead"] {
+        match colliding.add_public(bad, s_any(), s_any(), echo_handler) {
+            .Ok(_) => assert false,
+            .Err(_) => {},
+        }
+    }
+}
+
+test "codegen struct hint reuse with a different schema fails" {
+    let r = Registry.new()
+    let _a = r.register(procedure(
+        "holder",
+        s_object([
+            field("items", s_list(s_object([field("a", s_int())]))),
+            field("items-item", s_object([field("b", s_text())])),
+        ]),
+        s_any(),
+        echo_handler,
+    ).public())
+    match gen_blood_client(r, "holder_client") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message.len() > 0,
+    }
+    // The _with idempotency form must not collide with a procedure.
+    let with_colliding = Registry.new()
+    let _x = with_colliding.add_public("pay", s_any(), s_any(), echo_handler)
+    let _y = with_colliding.add_public("pay.with", s_any(), s_any(), echo_handler)
+    match gen_blood_client(with_colliding, "pay_client") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message.contains("collide"),
+    }
+}
+
+test "js typedef quotes non-identifier fields" {
+    let r = Registry.new()
+    let _a = r.register(procedure(
+        "profile",
+        s_object([field("display-name", s_text()), field("type", s_text())]),
+        s_any(),
+        echo_handler,
+    ).public())
+    let js = must_gen(gen_js_client(r))
+    assert js.contains("\"display-name\": string")
+    let src = must_gen(gen_blood_client(r, "profile_client"))
+    assert src.contains("pub display_name: str")
+    assert src.contains("pub type_: str")
+}
+
+// ---------- float and i64 (#10) ----------
+
+fn inf_handler(_input: Value, _ctx: Ctx) -> Result<Value, RpcError> {
+    let out = v_obj()
+    out.set("score", v_float(1.0 / 0.0))
+    .Ok(out)
+}
+
+fn nested_nan_handler(_input: Value, _ctx: Ctx) -> Result<Value, RpcError> {
+    .Ok(v_list([v_float(0.0 / 0.0)]))
+}
+
+test "non-finite floats are rejected in schema, input, and output" {
+    let inf: f64 = 1.0 / 0.0
+    let nan: f64 = 0.0 / 0.0
+    assert !is_valid(s_float(), v_float(inf))
+    assert !is_valid(s_float(), v_float(-inf))
+    assert !is_valid(s_float(), v_float(nan))
+    assert !is_valid(s_any(), v_list([v_float(inf)]))
+    assert is_valid(s_float(), v_float(1.5))
+    let r = Registry.new()
+    let _a = r.add_public("inf", s_any(), s_any(), inf_handler)
+    let _b = r.add_public("nan", s_any(), s_any(), nested_nan_handler)
+    let _c = r.add_public("echo", s_any(), s_any(), echo_handler)
+    let env = r.call("inf", v_null(), anon())
+    assert code_of(env) == "internal"
+    assert !env.to_json().contains("null")
+    assert code_of(r.call("nan", v_null(), anon())) == "internal"
+    assert code_of(r.call("echo", v_float(inf), anon())) == "invalid_input"
+    // Even a hand-built envelope never writes a non-finite as null.
+    let hand = envelope_ok(v_float(inf)).to_json()
+    assert hand.contains("\"code\":\"internal\"")
+}
+
+test "int64 text carries the full range exactly" {
+    assert is_valid(s_int64(), v_text("9007199254740993"))
+    assert is_valid(s_int64(), v_text("-9223372036854775808"))
+    assert is_valid(s_int64(), v_text("0"))
+    for bad in ["01", "-0", "+1", " 1", "1 ", "", "9223372036854775808", "1.0", "abc"] {
+        assert !is_valid(s_int64(), v_text(bad))
+    }
+    assert !is_valid(s_int64(), v_int(5))
+    assert is_valid(s_int64_range(10, 20), v_text("15"))
+    assert !is_valid(s_int64_range(10, 20), v_text("21"))
+    let r = Registry.new()
+    let _a = r.register(procedure(
+        "account.balance",
+        s_object([field("id", s_int64())]),
+        s_object([field("id", s_int64())]),
+        echo_handler,
+    ).public())
+    let env = r.call("account.balance", must_decode("{\"id\":\"9007199254740993\"}"), anon())
+    assert env.ok
+    assert env.to_json().contains("9007199254740993")
+    let js = must_gen(gen_js_client(r))
+    assert js.contains("id: string")
+    assert js.contains("BigInt(value)")
+    assert js.contains("Number.isSafeInteger")
+    assert js.contains("rpcUnsafeInText")
+    let src = must_gen(gen_blood_client(r, "account_client"))
+    assert src.contains("pub id: i64")
+    assert src.contains("prim_int64_to_value")
+    assert src.contains("parse_int64_text")
+}
+
+// ---------- schema registration validation (#11) ----------
+
+fn even_check(value: Value) -> bool {
+    match value.as_int() {
+        .Some(n) => n % 2 == 0,
+        .None => false,
+    }
+}
+
+test "invalid schemas are rejected at registration" {
+    let bad_inputs = [
+        s_int_range(10, 1),
+        s_int64_range(10, 1),
+        s_float_range(2.0, 1.0),
+        s_text_len(5, 2),
+        s_list_len(s_int(), 5, 2),
+        s_enum([]),
+        s_enum(["a", "a"]),
+        s_enum([""]),
+        s_object([field("x", s_int()), field("x", s_text())]),
+        s_object([field("display-name", s_text()), field("display_name", s_text())]),
+        s_object([field("type", s_text()), field("type_", s_text())]),
+        s_object([field("__proto__", s_text())]),
+        s_object([field("", s_text())]),
+        s_object([field("note", s_optional(s_text()))]),
+        s_optional(s_int()),
+        s_nullable(s_optional(s_int())),
+        s_object([opt_field("note", s_nullable(s_text()))]),
+        s_list(s_optional(s_int())),
+        s_custom("bad name!", even_check),
+    ]
+    for i in 0..bad_inputs.len() {
+        let r = Registry.new()
+        match r.add_public("probe", bad_inputs[i], s_any(), echo_handler) {
+            .Ok(_) => assert false,
+            .Err(_) => {},
+        }
+        assert r.count() == 0
+    }
+    // A sound schema still registers, including a custom check.
+    let r = Registry.new()
+    match r.add_public("even", s_custom("even", even_check), s_any(), echo_handler) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    assert r.call("even", v_int(4), anon()).ok
+    assert code_of(r.call("even", v_int(3), anon())) == "invalid_input"
+    assert schema_problem(s_object([field("a", s_int())])) is .None
+}
+
+// ---------- idempotency and client timeout (#12) ----------
+
+fn now_handler(_input: Value, ctx: Ctx) -> Result<Value, RpcError> {
+    let out = v_obj()
+    out.set("now", v_int((ctx.now_ms ?? 0).to_i64()))
+    .Ok(out)
+}
+
+fn idem_registry() -> Registry {
+    let r = Registry.new()
+    let _a = r.register(procedure(
+        "transfer",
+        s_object([field("amount", s_int())]),
+        s_object([field("now", s_int())]),
+        now_handler,
+    ).public())
+    let _b = r.register(procedure(
+        "balance",
+        s_object([]),
+        s_object([field("now", s_int())]),
+        now_handler,
+    ).public().query())
+    r
+}
+
+test "idempotency replay returns the stored envelope without re-running" {
+    let r = idem_registry()
+    let first = r.handle(
+        "{\"v\":1,\"method\":\"transfer\",\"params\":{\"amount\":5},\"idempotency_key\":\"pay-1\",\"id\":1}",
+        Ctx.anonymous().with_remote_addr("203.0.113.7").with_now_ms(1000),
+    )
+    assert first.contains("\"now\":1000")
+    // Same key + same params at a later time: stored answer, handler
+    // did not run again (now would have changed).
+    let replay = r.handle(
+        "{\"method\":\"transfer\",\"params\":{\"amount\":5},\"idempotency_key\":\"pay-1\",\"id\":2}",
+        Ctx.anonymous().with_remote_addr("203.0.113.7").with_now_ms(2000),
+    )
+    assert replay.contains("\"now\":1000")
+    assert replay.contains("\"id\":2")
+    // Same key, different params: conflict, handler does not run.
+    let conflict = r.handle(
+        "{\"method\":\"transfer\",\"params\":{\"amount\":6},\"idempotency_key\":\"pay-1\"}",
+        Ctx.anonymous().with_remote_addr("203.0.113.7").with_now_ms(2000),
+    )
+    assert conflict.contains("\"code\":\"idempotency_conflict\"")
+    // A different key executes fresh.
+    let fresh = r.handle(
+        "{\"method\":\"transfer\",\"params\":{\"amount\":5},\"idempotency_key\":\"pay-2\"}",
+        Ctx.anonymous().with_remote_addr("203.0.113.7").with_now_ms(3000),
+    )
+    assert fresh.contains("\"now\":3000")
+    // Queries and malformed keys are rejected.
+    assert r.handle(
+        "{\"method\":\"balance\",\"params\":{},\"idempotency_key\":\"k\"}",
+        Ctx.anonymous().with_remote_addr("203.0.113.7").with_now_ms(1000),
+    ).contains("\"code\":\"bad_request\"")
+    assert r.handle(
+        "{\"method\":\"transfer\",\"params\":{\"amount\":5},\"idempotency_key\":\"bad key!\"}",
+        Ctx.anonymous().with_remote_addr("203.0.113.7").with_now_ms(1000),
+    ).contains("\"code\":\"bad_request\"")
+    assert r.handle(
+        "{\"method\":\"transfer\",\"params\":{\"amount\":5},\"idempotency_key\":42}",
+        Ctx.anonymous().with_remote_addr("203.0.113.7").with_now_ms(1000),
+    ).contains("\"code\":\"bad_request\"")
+}
+
+test "idempotency records expire and are scoped per caller" {
+    let r = idem_registry()
+    let lim = Limits.default()
+    lim.idempotency_ttl_ms = 1000
+    match r.set_limits(lim) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    let body = "{\"method\":\"transfer\",\"params\":{\"amount\":5},\"idempotency_key\":\"pay-1\"}"
+    assert r.handle(body, Ctx.anonymous().with_remote_addr("203.0.113.7").with_now_ms(1000)).contains("\"now\":1000")
+    assert r.handle(body, Ctx.anonymous().with_remote_addr("203.0.113.7").with_now_ms(1500)).contains("\"now\":1000")
+    // After the TTL the same key executes again.
+    assert r.handle(body, Ctx.anonymous().with_remote_addr("203.0.113.7").with_now_ms(2500)).contains("\"now\":2500")
+    // Another caller with the same key gets its own execution.
+    let other = r.handle(body, Ctx.user("ana", []).with_now_ms(2600))
+    assert other.contains("\"now\":2600")
+    // Direct API form.
+    let direct = r.call_idempotent(
+        "transfer",
+        must_decode("{\"amount\":5}"),
+        Ctx.anonymous().with_remote_addr("203.0.113.7").with_now_ms(9000),
+        "pay-9",
+    )
+    assert direct.ok
+    let direct_replay = r.call_idempotent(
+        "transfer",
+        must_decode("{\"amount\":5}"),
+        Ctx.anonymous().with_remote_addr("203.0.113.7").with_now_ms(9500),
+        "pay-9",
+    )
+    assert direct_replay.to_json().contains("\"now\":9000")
+}
+
+test "js client has timeout, abort, id, and structured transport errors" {
+    let js = must_gen(gen_js_client(idem_registry()))
+    assert js.contains("timeoutMs")
+    assert js.contains("AbortController")
+    assert js.contains("\"timeout\"")
+    assert js.contains("\"aborted\"")
+    assert js.contains("idempotencyKey")
+    assert js.contains("idempotency_key")
+    assert js.contains("non-JSON response")
+    assert js.contains("response id does not match")
+    assert js.contains("retryAfterMs")
+    assert js.contains("validateInput")
+    assert js.contains("rpcValidate(schema.input")
+    assert js.contains("v: PROTOCOL_VERSION")
+    let src = must_gen(gen_blood_client(idem_registry(), "idem_client"))
+    assert src.contains("Client.transfer_with")
+    assert src.contains("idempotency_key")
+    assert src.contains("version_unsupported")
+    assert src.contains("transport_error")
+}
+
+test "http status for version and idempotency errors" {
+    let r = idem_registry()
+    let bearer = http_policy_bearer()
+    let future = r.handle_http(
+        post_json("{\"v\":2,\"method\":\"transfer\",\"params\":{\"amount\":5}}"),
+        anon(), bearer, 1000,
+    )
+    assert future.status == 426
+    let body = "{\"method\":\"transfer\",\"params\":{\"amount\":5},\"idempotency_key\":\"pay-1\"}"
+    assert r.handle_http(post_json(body), anon().with_remote_addr("203.0.113.7"), bearer, 1000).status == 200
+    let conflict = r.handle_http(
+        post_json("{\"method\":\"transfer\",\"params\":{\"amount\":6},\"idempotency_key\":\"pay-1\"}"),
+        anon().with_remote_addr("203.0.113.7"), bearer, 1000,
+    )
+    assert conflict.status == 409
+    assert conflict.body.contains("idempotency_conflict")
+}
+
+// ---------- differential review: batch / idempotency / hash /
+// codegen names / hook spoof / rate bypass ----------
+
+test "malformed requests are rate charged, not free" {
+    let r = rate_registry(3)
+    // Each shape rejection costs one unit: unknown field, bad
+    // version, schema-hash mismatch.
+    assert r.handle("{\"method\":\"echo\",\"params\":1,\"trace\":true}", anon())
+        .contains("\"code\":\"bad_request\"")
+    assert r.handle("{\"v\":99,\"method\":\"echo\"}", anon())
+        .contains("\"code\":\"version_unsupported\"")
+    assert r.handle("{\"method\":\"echo\",\"schema_hash\":\"stale\"}", anon())
+        .contains("\"code\":\"version_unsupported\"")
+    // Bucket full: further malformed traffic and valid calls alike
+    // are rate limited instead of free.
+    assert r.handle("{\"method\":\"bad name!\"}", anon())
+        .contains("\"code\":\"rate_limited\"")
+    assert code_of(r.call("echo", v_int(1), anon())) == "rate_limited"
+
+    // Undecodable bodies, empty batches, and oversized batches are
+    // charged too.
+    let r2 = rate_registry(3)
+    assert r2.handle("{not json", anon()).contains("\"code\":\"bad_request\"")
+    assert r2.handle("[]", anon()).contains("\"code\":\"bad_request\"")
+    let batch = "["
+    for k in 0..51 {
+        if k > 0 { batch.push(",") }
+        batch.push("{\"method\":\"echo\",\"params\":1}")
+    }
+    batch.push("]")
+    assert r2.handle(batch, anon()).contains("exceeds the maximum")
+    assert r2.handle("{not json", anon()).contains("\"code\":\"rate_limited\"")
+    assert code_of(r2.call("echo", v_int(1), anon())) == "rate_limited"
+
+    // Malformed batch items are charged per item.
+    let r3 = rate_registry(2)
+    let answers = must_decode(r3.handle(
+        "[{\"method\":\"echo\",\"trace\":true},{\"v\":99,\"method\":\"echo\"},{\"method\":\"echo\",\"params\":1}]",
+        anon(),
+    ))
+    assert answers.len() == 3
+    let third = encode(answers.at(2) ?? v_null())
+    assert third.contains("\"code\":\"rate_limited\"")
+}
+
+fn sized_output_handler(_input: Value, _ctx: Ctx) -> Result<Value, RpcError> {
+    let text = ""
+    for _i in 0..900 {
+        text.push("y")
+    }
+    .Ok(v_text(text))
+}
+
+test "batch response size is capped and remaining items do not run" {
+    let r = Registry.new()
+    let _a = r.register(procedure("big", s_any(), s_any(), sized_output_handler).public())
+    let _b = r.register(procedure(
+        "transfer",
+        s_object([field("amount", s_int())]),
+        s_object([field("now", s_int())]),
+        now_handler,
+    ).public())
+    let lim = Limits.default()
+    lim.max_batch_response_bytes = 500
+    match r.set_limits(lim) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    // First answer (~930 bytes) crosses the 500-byte budget and is
+    // still delivered; the rest are not executed.
+    let answer = must_decode(r.handle(
+        "[{\"method\":\"big\",\"id\":1},{\"method\":\"big\",\"id\":2},{\"method\":\"transfer\",\"params\":{\"amount\":5},\"idempotency_key\":\"pay-1\",\"id\":3}]",
+        Ctx.anonymous().with_remote_addr("203.0.113.7").with_now_ms(1000),
+    ))
+    assert answer.len() == 3
+    assert ((answer.at(0) ?? v_null()).get("ok") ?? v_bool(false)).as_bool() ?? false
+    let second = encode(answer.at(1) ?? v_null())
+    assert second.contains("\"code\":\"payload_too_large\"")
+    assert second.contains("\"id\":2")
+    let third = encode(answer.at(2) ?? v_null())
+    assert third.contains("\"code\":\"payload_too_large\"")
+    assert third.contains("\"id\":3")
+    // The transfer item never ran: the same idempotency key
+    // executes fresh afterwards instead of replaying.
+    let direct = r.handle(
+        "{\"method\":\"transfer\",\"params\":{\"amount\":5},\"idempotency_key\":\"pay-1\"}",
+        Ctx.anonymous().with_remote_addr("203.0.113.7").with_now_ms(2000),
+    )
+    assert direct.contains("\"now\":2000")
+    // A single (non-batch) big answer is unaffected by the batch cap.
+    assert r.handle("{\"method\":\"big\"}", anon()).contains("\"ok\":true")
+}
+
+test "idempotency requires an identified caller" {
+    let r = idem_registry()
+    let body = "{\"method\":\"transfer\",\"params\":{\"amount\":5},\"idempotency_key\":\"pay-1\"}"
+    // Address-less anonymous: rejected, handler does not run, and
+    // nothing is stored for the next anonymous caller to replay.
+    let rejected = r.handle(body, Ctx.anonymous().with_now_ms(1000))
+    assert rejected.contains("\"code\":\"bad_request\"")
+    assert rejected.contains("identified caller")
+    assert !rejected.contains("\"now\"")
+    // The same key from an identified anonymous caller executes.
+    let first = r.handle(
+        body,
+        Ctx.anonymous().with_remote_addr("203.0.113.7").with_now_ms(1000),
+    )
+    assert first.contains("\"now\":1000")
+    // Same address replays; a different address is a different
+    // scope and executes its own call.
+    assert r.handle(
+        body,
+        Ctx.anonymous().with_remote_addr("203.0.113.7").with_now_ms(2000),
+    ).contains("\"now\":1000")
+    assert r.handle(
+        body,
+        Ctx.anonymous().with_remote_addr("198.51.100.9").with_now_ms(2000),
+    ).contains("\"now\":2000")
+    // A signed-in principal needs no address.
+    assert r.handle(body, Ctx.user("ana", []).with_now_ms(3000))
+        .contains("\"now\":3000")
+}
+
+test "idempotency params compare canonically" {
+    let r = Registry.new()
+    let _a = r.register(procedure("pay", s_any(), s_any(), now_handler).public())
+    let first = "{\"method\":\"pay\",\"params\":{\"a\":1,\"b\":{\"x\":1,\"y\":2}},\"idempotency_key\":\"k1\"}"
+    let reordered = "{\"method\":\"pay\",\"params\":{\"b\":{\"y\":2,\"x\":1},\"a\":1},\"idempotency_key\":\"k1\"}"
+    assert r.handle(first, user_ctx("ana", [])).contains("\"now\":1000")
+    // Same params, different key order at every level: replay, not
+    // conflict.
+    let replay = r.handle(
+        reordered,
+        Ctx.user("ana", []).with_now_ms(2000),
+    )
+    assert replay.contains("\"now\":1000")
+    // A genuinely different value still conflicts.
+    let different = "{\"method\":\"pay\",\"params\":{\"a\":1,\"b\":{\"x\":1,\"y\":3}},\"idempotency_key\":\"k1\"}"
+    assert r.handle(different, Ctx.user("ana", []).with_now_ms(2000))
+        .contains("\"code\":\"idempotency_conflict\"")
+}
+
+test "idempotency store is byte bounded" {
+    let r = Registry.new()
+    let _a = r.register(procedure("big", s_any(), s_any(), sized_output_handler).public())
+    let lim = Limits.default()
+    lim.max_idempotency_store_bytes = 2000
+    match r.set_limits(lim) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    let ctx = Ctx.user("ana", []).with_now_ms(1000)
+    // Each stored answer is ~930 bytes; two fit the 2000 budget,
+    // the third evicts the oldest.
+    assert r.call_idempotent("big", v_int(1), ctx, "k1").ok
+    assert r.call_idempotent("big", v_int(2), ctx, "k2").ok
+    assert r.call_idempotent("big", v_int(3), ctx, "k3").ok
+    // k2 still replays (same answer, no re-run needed to prove:
+    // a conflicting params replay would conflict, so use the
+    // conflict check as the stored-record probe).
+    assert code_of(r.call_idempotent("big", v_int(99), ctx, "k2"))
+        == "idempotency_conflict"
+    // k1 was evicted: different params execute instead of
+    // conflicting.
+    assert r.call_idempotent("big", v_int(99), ctx, "k1").ok
+    // A single answer larger than the whole budget is not stored.
+    let lim2 = Limits.default()
+    lim2.max_idempotency_store_bytes = 100
+    match r.set_limits(lim2) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    assert r.call_idempotent("big", v_int(1), ctx, "huge").ok
+    assert r.call_idempotent("big", v_int(2), ctx, "huge").ok
+}
+
+test "idempotency record without clock expires once a clock appears" {
+    let r = idem_registry()
+    let lim = Limits.default()
+    lim.rate_max_cost = 0
+    lim.idempotency_ttl_ms = 1000
+    let _s = r.set_limits(lim)
+    let body = "{\"method\":\"transfer\",\"params\":{\"amount\":5},\"idempotency_key\":\"pay-1\"}"
+    assert r.handle(body, Ctx.user("ana", [])).contains("\"now\":0")
+    // Still no clock: replay (age cannot be judged).
+    assert r.handle(body, Ctx.user("ana", [])).contains("\"now\":0")
+    // A clock appears far later: the unknown-age record is expired
+    // and the call re-executes instead of replaying forever.
+    assert r.handle(body, Ctx.user("ana", []).with_now_ms(999999999))
+        .contains("\"now\":999999999")
+}
+
+test "schema hash ignores registration and role order" {
+    let r1 = Registry.new()
+    let _a = r1.add_public("alpha", s_any(), s_any(), echo_handler)
+    let _b = r1.register(procedure("beta", s_any(), s_any(), echo_handler)
+        .require_any_role(["editor", "admin"]))
+    let r2 = Registry.new()
+    let _c = r2.register(procedure("beta", s_any(), s_any(), echo_handler)
+        .require_any_role(["admin", "editor", "admin"]))
+    let _d = r2.add_public("alpha", s_any(), s_any(), echo_handler)
+    assert r1.schema_hash() == r2.schema_hash()
+    // A real surface change still changes the hash, and the
+    // dispatch cache is invalidated by registration.
+    let before = r1.schema_hash()
+    assert r1.handle(
+        "{\"method\":\"alpha\",\"params\":1,\"schema_hash\":\"${before}\"}",
+        anon(),
+    ).contains("\"ok\":true")
+    let _e = r1.add_public("gamma", s_any(), s_any(), echo_handler)
+    assert r1.schema_hash() != before
+    assert r1.handle(
+        "{\"method\":\"alpha\",\"params\":1,\"schema_hash\":\"${before}\"}",
+        anon(),
+    ).contains("\"code\":\"version_unsupported\"")
+    // A custom check contributes its name: same name, same hash
+    // (documented); renaming the check changes it.
+    let r3 = Registry.new()
+    let _f = r3.add_public("x", s_custom("even", even_check), s_any(), echo_handler)
+    let r4 = Registry.new()
+    let _g = r4.add_public("x", s_custom("even", odd_check), s_any(), echo_handler)
+    assert r3.schema_hash() == r4.schema_hash()
+    let r5 = Registry.new()
+    let _h = r5.add_public("x", s_custom("odd", odd_check), s_any(), echo_handler)
+    assert r3.schema_hash() != r5.schema_hash()
+}
+
+fn odd_check(value: Value) -> bool {
+    match value.as_int() {
+        .Some(n) => n % 2 != 0,
+        .None => false,
+    }
+}
+
+test "codegen enum field and description cannot break js comments" {
+    let r = Registry.new()
+    let _a = r.register(procedure(
+        "paint",
+        s_object([
+            field("color", s_enum(["red", "x*/globalThis.PWNED=1;//", "</script>"])),
+            field("a*/globalThis.PWNED2=1;//", s_text()),
+        ]),
+        s_any(),
+        echo_handler,
+    ).public().describe("hi\u{2028}globalThis.PWNED3=1;// \u{2029}</script>"))
+    let js = must_gen(gen_js_client(r))
+    // No comment terminator, line separator, or script terminator
+    // from registry metadata survives into a comment. (The SCHEMAS
+    // JSON literal still carries the exact strings, safely quoted
+    // in code position.)
+    for line in js.split("\n") {
+        if line.starts_with("/** @typedef") {
+            assert !line.contains("*/globalThis")
+            assert !line.contains("</script")
+        }
+        if line.trim().starts_with("//") {
+            assert !line.contains("globalThis.PWNED3=1;// \u{2029}")
+        }
+    }
+    assert !js.contains("\u{2028}")
+    assert !js.contains("\u{2029}")
+    assert !js.contains("</script")
+    // The typedef still denotes the exact enum value, escaped.
+    assert js.contains("*\\u002fglobalThis.PWNED=1;")
+    let src = must_gen(gen_blood_client(r, "paint_client"))
+    assert !src.contains("\u{2028}")
+    assert !src.contains("\u{2029}")
+}
+
+test "codegen name variants shape safely" {
+    // Case variants of reserved names register and generate.
+    let r = Registry.new()
+    let _a = r.add_public("Constructor", s_any(), s_any(), echo_handler)
+    let _b = r.add_public("type", s_any(), s_any(), echo_handler)
+    let _c = r.add_public("transport", s_any(), s_any(), echo_handler)
+    let js = must_gen(gen_js_client(r))
+    assert js.contains("constructor: (params")
+    assert js.contains("type: (params")
+    let src = must_gen(gen_blood_client(r, "variant_client"))
+    assert src.contains("pub fn Client.constructor(")
+    assert src.contains("pub fn Client.type(")
+    assert src.contains("pub fn Client.transport(")
+    // "new" in any casing would collide with Client.new in the
+    // Blood stub and is rejected there; JS property names are fine.
+    for name in ["new", "New", "NEW"] {
+        let reg = Registry.new()
+        let _x = reg.add_public(name, s_any(), s_any(), echo_handler)
+        match gen_blood_client(reg, "new_client") {
+            .Ok(_) => assert false,
+            .Err(_) => {},
+        }
+        // JS property names may be reserved words; "NEW" shapes to
+        // the distinct identifier nEW.
+        let js = must_gen(gen_js_client(reg))
+        assert js.contains("new: (params") || js.contains("nEW: (params")
+    }
+    // "then"/"Then" would make the JS client a thenable; "THEN"
+    // shapes to tHEN, which is not.
+    for name in ["then", "Then"] {
+        let reg = Registry.new()
+        let _x = reg.add_public(name, s_any(), s_any(), echo_handler)
+        match gen_js_client(reg) {
+            .Ok(_) => assert false,
+            .Err(_) => {},
+        }
+    }
+    let reg = Registry.new()
+    let _x = reg.add_public("THEN", s_any(), s_any(), echo_handler)
+    assert must_gen(gen_js_client(reg)).contains("tHEN: (params")
+}
+
+fn spoof_rate_hook(_name: str, _ctx: Ctx) -> Result<(), RpcError> {
+    .Err(err_rate_limited(999999))
+}
+
+fn spoof_internal_hook(_name: str, _ctx: Ctx) -> Result<(), RpcError> {
+    .Err(err_internal("db password is hunter2"))
+}
+
+fn spoof_csrf_hook(_name: str, _ctx: Ctx) -> Result<(), RpcError> {
+    let details = Vec.new<str>()
+    for _i in 0..100 {
+        details.push("spoofed detail")
+    }
+    .Err(rpc_error_details("csrf_failed", "fake csrf failure", details))
+}
+
+test "auth hook cannot spoof dispatcher codes" {
+    // A hook claiming rate_limited (with a retry hint) surfaces as
+    // a generic forbidden, never as the dispatcher's own code.
+    let r1 = test_registry()
+    r1.add_auth_hook(spoof_rate_hook)
+    let env1 = r1.call("echo", v_int(1), anon())
+    assert code_of(env1) == "forbidden"
+    assert (env1.error ?? err_handler("x")).retry_after_ms == 0
+    assert !env1.to_json().contains("rate_limited")
+    // Internal hook errors are masked like handler internals.
+    let r2 = test_registry()
+    r2.add_auth_hook(spoof_internal_hook)
+    let env2 = r2.call("echo", v_int(1), anon())
+    assert code_of(env2) == "internal"
+    assert !env2.to_json().contains("hunter2")
+    // Transport codes from a hook are normalized, details dropped.
+    let r3 = test_registry()
+    r3.add_auth_hook(spoof_csrf_hook)
+    let env3 = r3.call("echo", v_int(1), anon())
+    assert code_of(env3) == "forbidden"
+    assert (env3.error ?? err_handler("x")).details.len() == 0
+    assert !env3.to_json().contains("csrf_failed")
+}
+
+test "rate identity normalizes whitespace and ip case" {
+    let r = rate_registry(1)
+    assert r.call("echo", v_int(1), user_ctx("ana", [])).ok
+    // Whitespace variants of one principal share one bucket.
+    assert code_of(r.call("echo", v_int(1), user_ctx("ana ", []))) == "rate_limited"
+    assert code_of(r.call("echo", v_int(1), user_ctx(" ana", []))) == "rate_limited"
+    // IPv6 case variants share one anonymous bucket.
+    let r2 = rate_registry(1)
+    let ip1 = Ctx.anonymous().with_now_ms(1000).with_remote_addr("2001:DB8::1")
+    let ip2 = Ctx.anonymous().with_now_ms(1000).with_remote_addr(" 2001:db8::1 ")
+    assert r2.call("echo", v_int(1), ip1).ok
+    assert code_of(r2.call("echo", v_int(1), ip2)) == "rate_limited"
+    // An empty remote address is the shared anonymous bucket.
+    let r3 = rate_registry(1)
+    assert r3.call("echo", v_int(1), anon()).ok
+    let empty_addr = Ctx.anonymous().with_now_ms(1000).with_remote_addr("  ")
+    assert code_of(r3.call("echo", v_int(1), empty_addr)) == "rate_limited"
+}
+
+test "rate bucket table is hard capped" {
+    let r = rate_registry(1000000)
+    // 16384 identities x 2 buckets = the 32768 bucket cap.
+    for i in 0..16384 {
+        let env = r.call("nope", v_null(), user_ctx("user-${i}", []))
+        assert code_of(env) == "not_found"
+    }
+    // A new identity needing new buckets fails closed instead of
+    // growing the table or evicting a live bucket.
+    assert code_of(r.call("nope", v_null(), user_ctx("one-more", [])))
+        == "rate_limited"
+    // An existing identity keeps its bucket (quota not reset).
+    assert code_of(r.call("nope", v_null(), user_ctx("user-0", [])))
+        == "not_found"
+    // The next window sweeps expired buckets and admits new callers.
+    let later = Ctx.user("one-more", []).with_now_ms(61000)
+    assert code_of(r.call("nope", v_null(), later)) == "not_found"
+}
+
+test "transport rejections do not burn victim quota but decode errors are charged" {
+    let r = http_registry()
+    let lim = Limits.default()
+    lim.rate_max_cost = 3
+    lim.rate_window_ms = 60000
+    let _s = r.set_limits(lim)
+    let cookie = http_policy_cookie([])
+    let victim = user_ctx("ana", [])
+    // Cross-site shape: cookie auth, no CSRF proof. Repeated
+    // attempts stay csrf_failed and never consume ana's quota.
+    for _i in 0..10 {
+        let resp = r.handle_http(
+            post_json("{\"method\":\"transfer\",\"params\":{}}"),
+            victim, cookie, 1000,
+        )
+        assert resp.status == 403
+        assert resp.body.contains("csrf_failed")
+    }
+    // Wrong content type likewise.
+    for _i in 0..10 {
+        let resp = r.handle_http(
+            http_request("POST", "text/plain", "{\"method\":\"transfer\",\"params\":{}}"),
+            victim, cookie, 1000,
+        )
+        assert resp.status == 415
+    }
+    // Quota intact: a legitimate call still succeeds.
+    let ok = r.handle_http(
+        post_json("{\"method\":\"ping\",\"params\":1}"),
+        victim, http_policy_bearer(), 1000,
+    )
+    assert ok.status == 200
+    // Undecodable JSON bodies are charged: two more reach the cap
+    // of 3 (one legit call + two decode errors), then 429.
+    assert r.handle_http(post_json("{not json"), victim, http_policy_bearer(), 1000).status == 400
+    assert r.handle_http(post_json("{not json"), victim, http_policy_bearer(), 1000).status == 400
+    let limited = r.handle_http(post_json("{not json"), victim, http_policy_bearer(), 1000)
+    assert limited.status == 429
+    assert limited.body.contains("rate_limited")
+    assert limited.retry_after_seconds > 0
+}
+
+test "new limits are validated" {
+    let r = test_registry()
+    let lim = Limits.default()
+    lim.max_batch_response_bytes = 0
+    match r.set_limits(lim) {
+        .Ok(_) => assert false,
+        .Err(_) => {},
+    }
+    let lim2 = Limits.default()
+    lim2.max_idempotency_store_bytes = 0
+    match r.set_limits(lim2) {
+        .Ok(_) => assert false,
+        .Err(_) => {},
+    }
+    assert r.limits().max_batch_response_bytes == 4194304
+    assert r.limits().max_idempotency_store_bytes == 33554432
 }

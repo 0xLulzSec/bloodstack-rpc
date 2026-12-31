@@ -4,10 +4,14 @@ namespace bloodstack_rpc
 //
 // Decoding follows RFC 8259: objects, arrays, strings with every escape
 // (including \uXXXX surrogate pairs), numbers, and the three literals.
-// A number with no fraction or exponent decodes as `Int` when it fits in
-// an i64 and as `Float` otherwise. Duplicate object keys keep the last
-// value. Nesting deeper than 128 levels is rejected, so hostile input
-// cannot exhaust the stack. Errors carry the byte offset of the problem.
+// A number with no fraction or exponent must fit in an i64: a larger
+// integer is rejected rather than silently rounded into a `Float`
+// (carry such values as `s_int64()` text). A float literal that
+// overflows to infinity (`1e999`) is rejected too. Duplicate object
+// keys are rejected, so a request cannot be read two ways by two
+// parsers. Nesting deeper than 128 levels is rejected, so hostile
+// input cannot exhaust the stack. Errors carry the byte offset of
+// the problem, never the offending content.
 //
 // Encoding is compact (no spaces). Non-ASCII text passes through as
 // UTF-8. A non-finite float (NaN or an infinity) has no JSON spelling:
@@ -47,22 +51,7 @@ pub fn encode_checked(v: Value) -> Result<str, str> {
 }
 
 fn has_non_finite(v: Value) -> bool {
-    match v {
-        .Float(x) => x != x || x > 1.7976931348623157e308 || x < -1.7976931348623157e308,
-        .List(items) => {
-            for item in items {
-                if has_non_finite(item) { return true }
-            }
-            false
-        }
-        .Object(fields) => {
-            for k in fields.keys_view() {
-                if has_non_finite(fields.get_cloned(k) ?? .Null) { return true }
-            }
-            false
-        }
-        _ => false,
-    }
+    value_has_non_finite(v)
 }
 
 fn write_value(mut out: std.bytes.Bytes, v: Value, pretty: bool) {
@@ -263,6 +252,9 @@ fn Parser.parse_object(mut p: Parser, depth: u64) -> Result<Value, str> {
         let value = match p.parse_value(depth + 1) {
             .Ok(v) => v,
             .Err(e) => return .Err(e),
+        }
+        if fields.contains(key) {
+            return .Err(p.err("duplicate object key"))
         }
         fields.insert(key, value)
         p.skip_ws()
@@ -476,17 +468,21 @@ fn Parser.parse_number(mut p: Parser) -> Result<Value, str> {
     let text = p.s[start..p.pos]
     if is_float {
         match try std.num.parse_f64(text) {
-            .Ok(x) => .Ok(.Float(x)),
+            .Ok(x) => {
+                if float_is_finite(x) {
+                    .Ok(.Float(x))
+                } else {
+                    .Err(p.err("the number is out of range"))
+                }
+            }
             .Err(_) => .Err(p.err("the number is out of range")),
         }
     } else {
         let as_int: Option<i64> = try std.num.parse_i64(text)
         match as_int {
             .Some(n) => .Ok(.Int(n)),
-            .None => match try std.num.parse_f64(text) {
-                .Ok(x) => .Ok(.Float(x)),
-                .Err(_) => .Err(p.err("the number is out of range")),
-            },
+            // Never round a big integer into a float silently.
+            .None => .Err(p.err("the integer is out of i64 range")),
         }
     }
 }

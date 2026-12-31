@@ -3,7 +3,7 @@
 /// generated client stubs for Blood and JavaScript.
 Package {
     name: "bloodstack_rpc"
-    version: "0.1.0"
+    version: "0.2.0"
     caps: []
     deps: []
 }

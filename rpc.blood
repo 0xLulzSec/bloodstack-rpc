@@ -23,26 +23,42 @@ namespace bloodstack_rpc
 //     for you), or explicitly disable it in the limits. Dispatch
 //     without a clock while rate limiting is enabled fails closed.
 //
-// Every call answers with an envelope:
-//   success: {"ok":true,"result":<value>}
-//   failure: {"ok":false,"error":{"code":...,"message":...,"details":[...]}}
+// Wire protocol version 1. A request is
+// {"v":1,"method":"math.add","params":{...},"id":1} with optional
+// "idempotency_key" (mutations) and "schema_hash" (handshake).
+// `v` may be omitted by pre-versioning callers and is then read as 1;
+// any other version is rejected with `version_unsupported`, and
+// unknown request fields are rejected rather than ignored, so a
+// future field is never silently misread. Every envelope carries
+// "v":1:
+//   success: {"v":1,"ok":true,"result":<value>}
+//   failure: {"v":1,"ok":false,"error":{"code":...,"message":...,"details":[...]}}
 // When the request carried an `id` (text of at most `max_id_bytes`, or
 // an integer), the envelope echoes it; any other `id` is rejected.
 //
-// Error codes produced by the dispatcher itself:
+// Error codes produced by the dispatcher itself (reserved: handlers
+// and hooks cannot spoof them, see `sanitize_handler_error`):
 //   bad_request          the request JSON or its shape was not usable
 //   payload_too_large    the body exceeded `max_body_bytes`
-//   not_found            no procedure with that name
+//   not_found            no procedure with that name (never echoed)
 //   invalid_input        the input failed its schema (details capped)
-//   invalid_output       the handler result failed its schema
 //   unauthorized         the procedure needs a signed-in caller
 //   forbidden            the caller lacks the required role(s), or an
 //                        auth hook denied the call
 //   rate_limited         the caller exceeded the rate limit
 //                        (`retry_after_ms` says when to retry)
-//   internal             server misconfiguration (e.g. no clock)
-// Handlers may return any code they like; `handler_error` is the
-// conventional one for an expected domain failure.
+//   version_unsupported  unknown wire version or schema hash
+//   idempotency_conflict an idempotency key was reused with other params
+//   internal             a server-side failure: handler output failed
+//                        its schema or size/non-finite checks, a masked
+//                        internal error, or misconfiguration. Details
+//                        stay on the server; the client sees only
+//                        "internal error".
+// Handlers return expected domain failures with their own code
+// (`handler_error` is the conventional one) via `rpc_error` /
+// `err_handler` — those messages are sent to the client, so never put
+// secrets in them. Anything internal goes through `err_internal` /
+// `rpc_error_internal` and is masked to a generic `internal`.
 
 // ---------- errors ----------
 
@@ -52,14 +68,25 @@ pub struct RpcError {
     details: Vec<str>
     /// Milliseconds until a rate-limited caller may retry; 0 otherwise.
     retry_after_ms: u64
+    /// True when code/message/details are meant for the client.
+    /// Internal errors are masked by the dispatcher before they
+    /// leave the server.
+    is_public: bool
 }
 
+/// The wire protocol version this package speaks.
+pub fn protocol_version() -> u64 { 1 }
+
+/// A public, client-visible error: an expected domain failure.
+/// The message and details are sent as written (capped in length),
+/// so never put secrets, SQL, paths, or stack traces in them.
 pub fn rpc_error(code: str, message: str) -> RpcError {
     RpcError {
         code: code.clone(),
         message: message.clone(),
         details: Vec.new<str>(),
         retry_after_ms: 0,
+        is_public: true,
     }
 }
 
@@ -69,6 +96,20 @@ pub fn rpc_error_details(code: str, message: str, details: Vec<str>) -> RpcError
         message: message.clone(),
         details: details.clone(),
         retry_after_ms: 0,
+        is_public: true,
+    }
+}
+
+/// An internal error: the dispatcher replaces it with a generic
+/// `internal` / "internal error" envelope. Use for anything whose
+/// message describes server internals; log the real cause server-side.
+pub fn rpc_error_internal(message: str) -> RpcError {
+    RpcError {
+        code: "internal",
+        message: message.clone(),
+        details: Vec.new<str>(),
+        retry_after_ms: 0,
+        is_public: false,
     }
 }
 
@@ -77,6 +118,7 @@ pub fn err_not_found(message: str) -> RpcError { rpc_error("not_found", message)
 pub fn err_unauthorized(message: str) -> RpcError { rpc_error("unauthorized", message) }
 pub fn err_forbidden(message: str) -> RpcError { rpc_error("forbidden", message) }
 pub fn err_handler(message: str) -> RpcError { rpc_error("handler_error", message) }
+pub fn err_internal(message: str) -> RpcError { rpc_error_internal(message) }
 
 pub fn err_rate_limited(retry_after_ms: u64) -> RpcError {
     let e = rpc_error("rate_limited", "rate limit exceeded; retry later")
@@ -97,6 +139,103 @@ pub fn RpcError.to_value(e: RpcError) -> Value {
         out.set("retry_after_ms", v_int(e.retry_after_ms.to_i64()))
     }
     out
+}
+
+/// Codes only the dispatcher/transport may produce. A handler or hook
+/// returning one is spoofing (e.g. a fake `unauthorized` that makes a
+/// client log the user out), so it is normalized away.
+fn is_reserved_code(code: str) -> bool {
+    let reserved = ["bad_request", "payload_too_large", "not_found",
+        "invalid_input", "invalid_output", "unauthorized", "forbidden",
+        "rate_limited", "internal", "csrf_failed", "method_not_allowed",
+        "unsupported_media_type", "version_unsupported",
+        "idempotency_conflict", "transport_error", "timeout", "aborted"]
+    for r in reserved {
+        if r == code {
+            return true
+        }
+    }
+    false
+}
+
+fn valid_error_code(code: str) -> bool {
+    if code.len() == 0 || code.len() > 64 {
+        return false
+    }
+    for i in 0..code.len() {
+        let b = code.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn truncate_chars(s: str, max_chars: u64) -> str {
+    if max_chars == 0 {
+        return ""
+    }
+    let n: u64 = 0
+    for i in 1..s.len() {
+        if s.is_char_boundary(i) {
+            n = n + 1
+            if n == max_chars {
+                return s[0..i].clone()
+            }
+        }
+    }
+    s.clone()
+}
+
+/// Cap a public error's message/details so a handler cannot amplify
+/// a response or smuggle control characters into client logs.
+fn capped_public_error(e: RpcError, code: str) -> RpcError {
+    let details = Vec.new<str>()
+    for d in e.details {
+        if details.len() >= 50 {
+            break
+        }
+        details.push(truncate_chars(d, 512))
+    }
+    RpcError {
+        code: code.clone(),
+        message: truncate_chars(e.message, 512),
+        details: details,
+        retry_after_ms: 0,
+        is_public: true,
+    }
+}
+
+fn masked_internal_error() -> RpcError {
+    rpc_error("internal", "internal error")
+}
+
+/// What a handler error becomes on the wire: internal errors are
+/// masked, reserved or malformed codes become `handler_error`, and
+/// message/details are capped.
+fn sanitize_handler_error(e: RpcError) -> RpcError {
+    if !e.is_public {
+        return masked_internal_error()
+    }
+    if is_reserved_code(e.code) || !valid_error_code(e.code) {
+        return capped_public_error(e, "handler_error")
+    }
+    capped_public_error(e, e.code)
+}
+
+/// What an auth-hook denial becomes on the wire: a hook may deny as
+/// `unauthorized` or `forbidden` (with a capped public message);
+/// anything else is normalized to a generic `forbidden`, and internal
+/// hook errors are masked.
+fn sanitize_hook_error(e: RpcError) -> RpcError {
+    if !e.is_public {
+        return masked_internal_error()
+    }
+    if e.code == "unauthorized" || e.code == "forbidden" {
+        return capped_public_error(e, e.code)
+    }
+    rpc_error("forbidden", "the call was denied")
 }
 
 // ---------- caller context ----------
@@ -198,6 +337,31 @@ pub struct Limits {
     pub rate_max_cost: u64
     /// Rate-limit window length in milliseconds.
     pub rate_window_ms: u64
+    /// How long an idempotency record is kept, in milliseconds
+    /// (measured with `ctx.now_ms`; without a clock records are kept
+    /// until capacity eviction). A replay inside the window returns
+    /// the stored envelope without re-running the handler.
+    pub idempotency_ttl_ms: u64
+    /// Largest number of stored idempotency records. When full, the
+    /// oldest record is evicted, so the dedup window is bounded in
+    /// count as well as time.
+    pub max_idempotency_records: u64
+    /// Largest total size of one batch answer, in encoded bytes.
+    /// Once the answers produced so far exceed this, the remaining
+    /// batch items are not executed and each answers
+    /// `payload_too_large`, so a small batch request cannot amplify
+    /// into an unbounded response (each item alone is already
+    /// bounded by `max_value_nodes`). The item that crosses the
+    /// limit is still delivered, so the total may overshoot by at
+    /// most one item's answer.
+    pub max_batch_response_bytes: u64
+    /// Largest total size of the idempotency store, in encoded
+    /// bytes (record keys included). Oldest records are evicted
+    /// until the store fits; a single answer larger than this is
+    /// not stored at all, so its replay re-executes. Without a byte
+    /// bound, `max_idempotency_records` large answers could pin
+    /// gigabytes.
+    pub max_idempotency_store_bytes: u64
 }
 
 pub fn Limits.default() -> Limits {
@@ -209,6 +373,10 @@ pub fn Limits.default() -> Limits {
         max_value_nodes: 100000,
         rate_max_cost: 600,
         rate_window_ms: 60000,
+        idempotency_ttl_ms: 86400000,
+        max_idempotency_records: 10000,
+        max_batch_response_bytes: 4194304,
+        max_idempotency_store_bytes: 33554432,
     }
 }
 
@@ -220,6 +388,36 @@ fn limits_problem(l: Limits) -> Option<str> {
     if l.max_value_nodes == 0 { return .Some("max_value_nodes must be positive") }
     if l.rate_max_cost > 0 && l.rate_window_ms == 0 {
         return .Some("rate_window_ms must be positive when rate limiting is enabled")
+    }
+    // Generous upper bounds: a limit set near u64 max is a disabled
+    // limit (and risks overflow in the rate math), so refuse it.
+    if l.max_body_bytes > 67108864 { return .Some("max_body_bytes must be at most 64 MiB") }
+    if l.max_batch_items > 10000 { return .Some("max_batch_items must be at most 10000") }
+    if l.max_details > 10000 { return .Some("max_details must be at most 10000") }
+    if l.max_id_bytes > 4096 { return .Some("max_id_bytes must be at most 4096") }
+    if l.max_value_nodes > 100000000 { return .Some("max_value_nodes must be at most 100000000") }
+    if l.rate_max_cost > 1000000000 { return .Some("rate_max_cost must be at most 1000000000") }
+    if l.rate_window_ms > 604800000 { return .Some("rate_window_ms must be at most one week") }
+    if l.max_idempotency_records == 0 {
+        return .Some("max_idempotency_records must be positive")
+    }
+    if l.max_idempotency_records > 1000000 {
+        return .Some("max_idempotency_records must be at most 1000000")
+    }
+    if l.idempotency_ttl_ms > 2592000000 {
+        return .Some("idempotency_ttl_ms must be at most 30 days")
+    }
+    if l.max_batch_response_bytes == 0 {
+        return .Some("max_batch_response_bytes must be positive")
+    }
+    if l.max_batch_response_bytes > 268435456 {
+        return .Some("max_batch_response_bytes must be at most 256 MiB")
+    }
+    if l.max_idempotency_store_bytes == 0 {
+        return .Some("max_idempotency_store_bytes must be positive")
+    }
+    if l.max_idempotency_store_bytes > 1073741824 {
+        return .Some("max_idempotency_store_bytes must be at most 1 GiB")
     }
     .None
 }
@@ -254,6 +452,13 @@ pub struct Procedure {
     auth: Auth
     kind: ProcKind
     cost: u64
+    /// Procedure version (default 1), reported by `describe` and
+    /// folded into the schema hash. Bump it on a breaking change;
+    /// prefer a new procedure name for a truly incompatible shape.
+    version: u64
+    /// Marked deprecated: still callable, flagged in `describe` and
+    /// in generated stubs so callers migrate.
+    deprecated: bool
     handler: fn(Value, Ctx) -> Result<Value, RpcError>
 }
 
@@ -274,6 +479,8 @@ pub fn procedure(
         auth: .Authenticated,
         kind: .Mutation,
         cost: 1,
+        version: 1,
+        deprecated: false,
         handler: handler,
     }
 }
@@ -340,6 +547,21 @@ pub fn Procedure.with_cost(p: Procedure, cost: u64) -> Procedure {
     copy
 }
 
+/// Set the procedure version (1..=1000000, checked at registration).
+pub fn Procedure.version(p: Procedure, version: u64) -> Procedure {
+    let copy = p.clone()
+    copy.version = version
+    copy
+}
+
+/// Mark the procedure deprecated: still callable, but flagged in
+/// `describe` and generated stubs.
+pub fn Procedure.deprecated(p: Procedure) -> Procedure {
+    let copy = p.clone()
+    copy.deprecated = true
+    copy
+}
+
 fn valid_role_name(role: str) -> bool {
     role.trim().len() > 0 && role.len() <= 128
 }
@@ -397,6 +619,7 @@ pub fn Envelope.with_id(e: Envelope, id: Value) -> Envelope {
 
 pub fn Envelope.to_value(e: Envelope) -> Value {
     let out = v_obj()
+    out.set("v", v_int(protocol_version().to_i64()))
     out.set("ok", v_bool(e.ok))
     if e.ok {
         out.set("result", e.result)
@@ -410,8 +633,26 @@ pub fn Envelope.to_value(e: Envelope) -> Value {
     out
 }
 
+/// Envelope JSON via the checked encoder: a non-finite float anywhere
+/// in the result becomes a generic `internal` envelope instead of a
+/// silent `null`.
 pub fn Envelope.to_json(e: Envelope) -> str {
-    encode(e.to_value())
+    match encode_checked(e.to_value()) {
+        .Ok(text) => text,
+        .Err(_) => encode(with_optional_id(
+            envelope_err(masked_internal_error()),
+            e.id,
+        ).to_value()),
+    }
+}
+
+/// Encode an answer value (single envelope or batch array) with the
+/// same non-finite guard as `Envelope.to_json`.
+fn encode_answer(answer: Value) -> str {
+    match encode_checked(answer) {
+        .Ok(text) => text,
+        .Err(_) => envelope_err(masked_internal_error()).to_json(),
+    }
 }
 
 // ---------- registry ----------
@@ -419,6 +660,23 @@ pub fn Envelope.to_json(e: Envelope) -> str {
 struct RateBucket {
     window_id: u64
     count: u64
+}
+
+struct IdemRecord {
+    /// Hash of the canonical params the key was first used with.
+    fingerprint: str
+    /// The stored answer envelope (without request id).
+    answer: Value
+    /// `ctx.now_ms` at first execution; 0 when no clock was supplied.
+    stored_ms: u64
+    has_clock: bool
+    /// Encoded answer size plus store-key size, charged against
+    /// `Limits.max_idempotency_store_bytes`.
+    size: u64
+    /// Store generation; order-list entries carry it so a stale
+    /// entry for a replaced record is skipped, never evicting the
+    /// fresh record.
+    seq: u64
 }
 
 /// A set of procedures plus auth hooks, limits, and rate-limit state.
@@ -431,6 +689,23 @@ pub struct Registry {
     hooks: Vec<fn(str, Ctx) -> Result<(), RpcError>>
     limits: Limits
     buckets: Map<str, RateBucket>
+    /// Window of the last expired-bucket sweep, so the sweep runs
+    /// at most once per window instead of on every call once the
+    /// bucket table is large.
+    buckets_cleaned_window: Option<u64>
+    idem: Map<str, IdemRecord>
+    idem_order: Vec<str>
+    /// Index of the oldest live entry in `idem_order`; eviction
+    /// advances it instead of rebuilding the list per eviction.
+    idem_order_head: u64
+    /// Total charged size of the idempotency store.
+    idem_bytes: u64
+    /// Monotonic idempotency store generation counter.
+    idem_seq: u64
+    /// Cached `schema_hash`, invalidated by `register`. The hash
+    /// encodes every schema, so recomputing it per request (or per
+    /// batch item) would be a CPU amplifier.
+    cached_schema_hash: Option<str>
 }
 
 pub fn Registry.new() -> Registry {
@@ -440,6 +715,13 @@ pub fn Registry.new() -> Registry {
         hooks: Vec.new<fn(str, Ctx) -> Result<(), RpcError>>(),
         limits: Limits.default(),
         buckets: Map.new<str, RateBucket>(),
+        buckets_cleaned_window: .None,
+        idem: Map.new<str, IdemRecord>(),
+        idem_order: Vec.new<str>(),
+        idem_order_head: 0,
+        idem_bytes: 0,
+        idem_seq: 0,
+        cached_schema_hash: .None,
     }
 }
 
@@ -471,9 +753,17 @@ pub fn Registry.set_auth_hook(
 }
 
 /// Append an auth hook. Hooks run in registration order before every
-/// call — including calls to unknown procedures, so probing is visible
-/// to audit/tenant checks — and returning an error denies the call
-/// with that error. Hooks run after the rate limiter.
+/// dispatched call — including calls to unknown procedures, so
+/// probing is visible to audit/tenant checks — and returning an
+/// error denies the call with that error. Hooks run after the rate
+/// limiter. Requests rejected before dispatch for shape reasons
+/// (malformed fields, bad version, schema-hash mismatch) do not
+/// reach hooks; they are rate-limit charged instead, so audit logs
+/// that need them should log at the transport. A hook denial may
+/// only surface as `unauthorized` or `forbidden` with a capped
+/// message: any other code is normalized to a generic `forbidden`
+/// and internal hook errors are masked, so a hook cannot spoof
+/// dispatcher codes such as `rate_limited`.
 pub fn Registry.add_auth_hook(
     mut r: Registry,
     hook: fn(str, Ctx) -> Result<(), RpcError>,
@@ -481,14 +771,22 @@ pub fn Registry.add_auth_hook(
     r.hooks.push(hook)
 }
 
-/// Register a procedure. Names must be non-empty, use only letters,
-/// digits, `_`, `-`, and `.`, and may not start or end with a dot.
-/// Registering the same name twice is an error, never a silent
-/// replace. The auth requirement and cost are validated here too, so
-/// a misconfigured procedure fails at startup, not per request.
+/// Register a procedure. Names must start with a letter or `_`, use
+/// only letters, digits, `_`, `-`, and `.`, have no empty segment,
+/// and may not end with a dot, `-`, or `_`; `__proto__`,
+/// `constructor`, and `prototype` are reserved. Registering the same
+/// name twice is an error, never a silent replace. The auth
+/// requirement, cost, version, description, and both schemas are
+/// validated here too (`schema_problem`), so a misconfigured
+/// procedure fails at startup, not per request.
 pub fn Registry.register(mut r: Registry, proc: Procedure) -> Result<(), RpcError> {
     if !valid_proc_name(proc.name) {
         return .Err(err_bad_request("invalid procedure name"))
+    }
+    if proc.description.len() > 1024 {
+        return .Err(err_bad_request(
+            "invalid description for procedure ${proc.name}: at most 1024 bytes",
+        ))
     }
     if auth_problem(proc.auth) is .Some(problem) {
         return .Err(err_bad_request("invalid auth for procedure ${proc.name}: ${problem}"))
@@ -498,11 +796,27 @@ pub fn Registry.register(mut r: Registry, proc: Procedure) -> Result<(), RpcErro
             "invalid cost for procedure ${proc.name}: must be 1..=1000",
         ))
     }
+    if proc.version == 0 || proc.version > 1000000 {
+        return .Err(err_bad_request(
+            "invalid version for procedure ${proc.name}: must be 1..=1000000",
+        ))
+    }
+    if schema_problem(proc.input) is .Some(problem) {
+        return .Err(err_bad_request(
+            "invalid input schema for procedure ${proc.name}: ${problem}",
+        ))
+    }
+    if schema_problem(proc.output) is .Some(problem) {
+        return .Err(err_bad_request(
+            "invalid output schema for procedure ${proc.name}: ${problem}",
+        ))
+    }
     if r.procs.contains(proc.name) {
         return .Err(err_bad_request("procedure already registered: ${proc.name}"))
     }
     r.procs.insert(proc.name.clone(), proc.clone())
     r.order.push(proc.name.clone())
+    r.cached_schema_hash = .None
     .Ok(())
 }
 
@@ -533,7 +847,19 @@ pub fn valid_proc_name(name: str) -> bool {
     if name.len() == 0 || name.len() > 128 {
         return false
     }
-    if name.byte(0) == 46 || name.byte(name.len() - 1) == 46 {
+    if name == "__proto__" || name == "constructor" || name == "prototype" {
+        return false
+    }
+    let first = name.byte(0)
+    let first_ok = (first >= 65 && first <= 90) || (first >= 97 && first <= 122)
+        || first == 95
+    if !first_ok {
+        return false
+    }
+    let last = name.byte(name.len() - 1)
+    let last_ok = (last >= 65 && last <= 90) || (last >= 97 && last <= 122)
+        || (last >= 48 && last <= 57)
+    if !last_ok {
         return false
     }
     for i in 0..name.len() {
@@ -542,6 +868,16 @@ pub fn valid_proc_name(name: str) -> bool {
             || (b >= 48 && b <= 57) || b == 95 || b == 45 || b == 46
         if !ok {
             return false
+        }
+        // No empty segment ("a..b", "a.-b", "a._b" shape to ambiguous
+        // stub identifiers).
+        if b == 46 && i + 1 < name.len() {
+            let next = name.byte(i + 1)
+            let next_ok = (next >= 65 && next <= 90) || (next >= 97 && next <= 122)
+                || (next >= 48 && next <= 57)
+            if !next_ok {
+                return false
+            }
         }
     }
     true
@@ -586,14 +922,129 @@ pub fn Registry.describe(r: Registry, ctx: Ctx) -> Result<Value, RpcError> {
                 .Mutation => "mutation",
             }))
             item.set("cost", v_int(p.cost.to_i64()))
+            item.set("version", v_int(p.version.to_i64()))
+            item.set("deprecated", v_bool(p.deprecated))
             item.set("input", schema_value(p.input))
             item.set("output", schema_value(p.output))
             list.push(item)
         }
     }
     let out = v_obj()
+    out.set("v", v_int(protocol_version().to_i64()))
+    out.set("schema_hash", v_text(r.schema_hash()))
     out.set("procedures", v_list(list))
     .Ok(out)
+}
+
+/// A deterministic fingerprint of the whole registry surface: wire
+/// version, and per procedure its name, kind, auth, version,
+/// deprecation, and input/output schemas. Generated stubs carry the
+/// hash they were built from; a caller may send it back as
+/// `schema_hash` and the dispatcher rejects a mismatch with
+/// `version_unsupported` instead of letting a stale stub drift.
+/// This is a drift detector, not a security MAC.
+///
+/// Registration order and role-list order do not affect the hash:
+/// procedures are hashed in name order and role lists are sorted
+/// and deduplicated, so two registries with the same surface hash
+/// alike. Description and rate cost are not part of the surface.
+/// A `s_custom` schema contributes only its name — the check
+/// function itself cannot be hashed — so swapping a custom check
+/// under the same name does not change the hash; rename the check
+/// (or bump the procedure version) when its meaning changes.
+///
+/// Computing the hash encodes every schema, so it costs
+/// O(surface). The dispatch path caches it in the registry
+/// (invalidated by `register`), making a presented `schema_hash`
+/// check per request or per batch item O(1) after the first
+/// computation instead of a CPU amplifier.
+pub fn Registry.schema_hash(r: Registry) -> str {
+    if r.cached_schema_hash is .Some(cached) {
+        return cached.clone()
+    }
+    compute_schema_hash(r)
+}
+
+/// The dispatch-path hash: cached in the registry, invalidated by
+/// `register`.
+fn Registry.schema_hash_cached(mut r: Registry) -> str {
+    if r.cached_schema_hash is .Some(cached) {
+        return cached.clone()
+    }
+    let hash = compute_schema_hash(r)
+    r.cached_schema_hash = .Some(hash.clone())
+    hash
+}
+
+fn compute_schema_hash(r: Registry) -> str {
+    let names = r.order.clone()
+    names.sort()
+    let canonical = "v${protocol_version()}"
+    for name in names {
+        let proc = r.procs.get_cloned(name)
+        if proc is .Some(p) {
+            canonical.push("|${p.name}")
+            canonical.push(match p.kind {
+                .Query => "|query",
+                .Mutation => "|mutation",
+            })
+            canonical.push("|${encode(auth_value(p.auth))}")
+            canonical.push("|ver${p.version}")
+            if p.deprecated {
+                canonical.push("|deprecated")
+            }
+            canonical.push("|in${encode(schema_value(p.input))}")
+            canonical.push("|out${encode(schema_value(p.output))}")
+        }
+    }
+    fingerprint(canonical)
+}
+
+/// Four independent polynomial hashes (mod four primes, so no
+/// overflow) rendered as hex: roughly 120 bits, so accidental or
+/// birthday-searched collisions are out of reach for a drift
+/// detector. For schema hashes and idempotency fingerprints; still
+/// not a MAC — anyone can compute it.
+fn fingerprint(text: str) -> str {
+    let h1: u64 = 7
+    let h2: u64 = 13
+    let h3: u64 = 17
+    let h4: u64 = 19
+    for i in 0..text.len() {
+        let b = text.byte(i).to_u64()
+        h1 = (h1 * 31 + b) % 1000000007
+        h2 = (h2 * 37 + b) % 998244353
+        h3 = (h3 * 131 + b) % 1000000009
+        h4 = (h4 * 137 + b) % 2147483647
+    }
+    "${hex_u64(h1)}-${hex_u64(h2)}-${hex_u64(h3)}-${hex_u64(h4)}-${text.len()}"
+}
+
+fn hex_u64(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    if n == 0 {
+        return "0"
+    }
+    let reversed = ""
+    let rest = n
+    loop {
+        if rest == 0 {
+            break
+        }
+        let d = rest % 16
+        reversed.push(digits[d..d + 1])
+        rest = rest / 16
+    }
+    let out = ""
+    let i = reversed.len()
+    loop {
+        if i == 0 {
+            break
+        }
+        i = i - 1
+        out.push(reversed[i..i + 1])
+    }
+    out
 }
 
 fn auth_value(auth: Auth) -> Value {
@@ -618,25 +1069,97 @@ fn auth_value(auth: Auth) -> Value {
     }
 }
 
+/// Role lists as a value, sorted and deduplicated: `describe`
+/// output and the schema hash are then independent of the order
+/// roles were declared in.
 fn text_list_value(items: Vec<str>) -> Value {
+    let sorted = items.clone()
+    sorted.sort()
     let list = Vec.new<Value>()
-    for item in items {
-        list.push(v_text(item))
+    let previous = ""
+    let first = true
+    for item in sorted {
+        if first || item != previous {
+            list.push(v_text(item))
+            previous = item.clone()
+            first = false
+        }
     }
     v_list(list)
 }
 
 // ---------- rate limiting ----------
 
+/// The bucket/store identity of a caller, normalized so trivial
+/// variants cannot mint fresh buckets or idempotency scopes: the
+/// principal is trimmed (`"ana"`, `"ana "`, and `" ana"` are one
+/// caller) and the remote address is trimmed and lowercased (IPv6
+/// hex case). Principal case is left alone — whether `Ana` and
+/// `ana` are one person is the identity provider's call. An empty
+/// remote address is no address.
 fn caller_identity(ctx: Ctx) -> str {
     if ctx.is_authenticated() {
-        let name = ctx.principal ?? ""
+        let name = (ctx.principal ?? "").trim()
         return "u:${name.len()}:${name}"
     }
     match ctx.remote_addr {
-        .Some(addr) => "ip:${addr.len()}:${addr}",
+        .Some(addr) => {
+            let shown = ascii_lower(addr.trim())
+            if shown.len() == 0 {
+                "anon"
+            } else {
+                "ip:${shown.len()}:${shown}"
+            }
+        }
         .None => "anon",
     }
+}
+
+/// Whether the caller can be told apart from other callers, for
+/// idempotency scoping: a signed-in principal, or a remote address.
+/// Anonymous callers without an address all share one identity, so
+/// storing a replay for them would hand one caller's envelope to
+/// another.
+fn caller_is_identified(ctx: Ctx) -> bool {
+    if ctx.is_authenticated() {
+        return true
+    }
+    match ctx.remote_addr {
+        .Some(addr) => addr.trim().len() > 0,
+        .None => false,
+    }
+}
+
+/// Hard cap on rate-limit buckets (two per caller+procedure pair).
+/// Rotating identities or procedure names inside one window cannot
+/// grow the table past this; a call that would need a new bucket
+/// while the table is full of current-window buckets is denied
+/// `rate_limited` until the window turns. Existing buckets are
+/// never evicted early, so filling the table cannot reset anyone's
+/// quota.
+fn max_rate_buckets() -> u64 { 32768 }
+
+/// Drop buckets from earlier windows. Runs at most once per window
+/// (tracked in the registry), so a large table does not make every
+/// call pay an O(table) rebuild.
+fn Registry.sweep_buckets(mut r: Registry, window_id: u64) {
+    if r.buckets_cleaned_window is .Some(cleaned) && cleaned >= window_id {
+        return
+    }
+    r.buckets_cleaned_window = .Some(window_id)
+    if r.buckets.len() <= 4096 {
+        return
+    }
+    let kept = Map.new<str, RateBucket>()
+    for key in r.buckets.keys_view() {
+        let bucket = r.buckets.get_cloned(key)
+        if bucket is .Some(b) {
+            if b.window_id >= window_id {
+                kept.insert(key.clone(), b.clone())
+            }
+        }
+    }
+    r.buckets = kept
 }
 
 /// Charge `cost` against the caller's overall and per-procedure
@@ -666,6 +1189,18 @@ fn Registry.consume_rate(
             }
         }
     }
+    // A new bucket while the table is at its hard cap: sweep
+    // expired buckets first (once per window), then fail closed
+    // rather than grow memory or evict a live bucket.
+    let needs_new_bucket = !r.buckets.contains(total_key) || !r.buckets.contains(proc_key)
+    if needs_new_bucket && r.buckets.len() >= max_rate_buckets() {
+        r.sweep_buckets(window_id)
+        if r.buckets.len() >= max_rate_buckets() {
+            let window_end = (window_id + 1) * limits.rate_window_ms
+            let retry = if window_end > now_ms { window_end - now_ms } else { 1 }
+            return .Some(envelope_err(err_rate_limited(retry)))
+        }
+    }
     for key in [total_key, proc_key] {
         let bucket = r.buckets.get_cloned(key.clone())
         let next = match bucket {
@@ -681,20 +1216,34 @@ fn Registry.consume_rate(
         r.buckets.insert(key.clone(), next.clone())
     }
     if r.buckets.len() > 4096 {
-        // Drop expired buckets so rotating identities cannot grow the
-        // map without bound.
-        let kept = Map.new<str, RateBucket>()
-        for key in r.buckets.keys_view() {
-            let bucket = r.buckets.get_cloned(key)
-            if bucket is .Some(b) {
-                if b.window_id >= window_id {
-                    kept.insert(key.clone(), b.clone())
-                }
-            }
-        }
-        r.buckets = kept
+        r.sweep_buckets(window_id)
     }
     .None
+}
+
+/// Charge one unit for a request rejected before dispatch (malformed
+/// shape, bad version, schema-hash mismatch, undecodable body,
+/// oversized batch). Without this, probing and malformed traffic
+/// were free: unlimited requests that never reached the limiter,
+/// each still costing decode and validation work. Returns the
+/// `rate_limited` denial when the caller's bucket is full, else
+/// `.None` and the caller answers its original rejection.
+///
+/// No charge is possible without a clock or with rate limiting
+/// explicitly disabled; the original rejection is answered then
+/// (a well-formed call in that state already fails closed or is
+/// the host's explicit opt-out). Transport rejections that happen
+/// before the body is trusted (method, content type, CSRF) are
+/// deliberately not charged here: a cross-site attacker carrying a
+/// victim's cookie must not be able to burn the victim's quota.
+fn Registry.charge_rejection(mut r: Registry, ctx: Ctx, name: str) -> Option<Envelope> {
+    if r.limits.rate_max_cost == 0 {
+        return .None
+    }
+    match ctx.now_ms {
+        .None => .None,
+        .Some(now_ms) => r.consume_rate(ctx, name, 1, now_ms),
+    }
 }
 
 // ---------- value size ----------
@@ -802,10 +1351,80 @@ fn auth_denial(auth: Auth, ctx: Ctx) -> Option<RpcError> {
 ///
 /// Order of checks: rate limit (unknown names included, so probing is
 /// limited), auth hooks (unknown names included), existence, auth
-/// requirement, input size and schema, handler, output size and
-/// schema. Auth is always checked before input validation and before
-/// the handler runs.
+/// requirement, idempotency replay, input size/non-finite/schema,
+/// handler, output size/non-finite/schema. Auth is always checked
+/// before input validation, before any idempotency replay, and before
+/// the handler runs. Handler and hook errors are sanitized (internal
+/// errors masked, reserved codes normalized); a handler result that
+/// fails its output checks becomes a generic `internal` with no
+/// schema details, and undeclared output fields are pruned.
 pub fn Registry.call(mut r: Registry, name: str, input: Value, ctx: Ctx) -> Envelope {
+    r.call_inner(name, input, ctx, .None).env
+}
+
+/// Call a mutation with an idempotency key. The first execution's
+/// envelope is stored (per caller + procedure + key) for
+/// `Limits.idempotency_ttl_ms`; a replay with the same key and the
+/// same params returns the stored envelope without re-running the
+/// handler, and the same key with different params is an
+/// `idempotency_conflict`. Params are compared canonically, so
+/// object key order does not matter. Keys are 1..=128 bytes of
+/// letters, digits, `_`, `-`, `.`, `:`. Queries reject keys: they
+/// are already safe to retry. Only completed envelopes (success or
+/// a public handler error) are stored.
+///
+/// The caller must be identifiable — a signed-in principal or a
+/// remote address (`Ctx.with_remote_addr`). Anonymous callers
+/// without an address cannot be told apart, so a key from one is
+/// rejected rather than letting one anonymous caller's stored
+/// envelope replay to another. Callers sharing one address (NAT)
+/// still share a scope: prefer signed-in principals for mutations
+/// whose result is caller-specific. The store is bounded in count
+/// and in total bytes (`Limits.max_idempotency_store_bytes`);
+/// an answer larger than the byte budget is not stored.
+pub fn Registry.call_idempotent(
+    mut r: Registry,
+    name: str,
+    input: Value,
+    ctx: Ctx,
+    key: str,
+) -> Envelope {
+    r.call_inner(name, input, ctx, .Some(key.clone())).env
+}
+
+pub fn valid_idempotency_key(key: str) -> bool {
+    if key.len() == 0 || key.len() > 128 {
+        return false
+    }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 95 || b == 45 || b == 46 || b == 58
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+struct CallOutcome {
+    env: Envelope
+    /// True when the handler ran and produced a completed envelope
+    /// (success or public handler error) worth storing for replay.
+    completed: bool
+}
+
+fn outcome(env: Envelope) -> CallOutcome {
+    CallOutcome { env: env.clone(), completed: false }
+}
+
+fn Registry.call_inner(
+    mut r: Registry,
+    name: str,
+    input: Value,
+    ctx: Ctx,
+    idem_key: Option<str>,
+) -> CallOutcome {
     let found = r.procs.get_cloned(name)
     let cost = match found {
         .Some(p) => p.cost,
@@ -814,69 +1433,276 @@ pub fn Registry.call(mut r: Registry, name: str, input: Value, ctx: Ctx) -> Enve
     if r.limits.rate_max_cost > 0 {
         match ctx.now_ms {
             .None => {
-                return envelope_err(rpc_error(
-                    "internal",
-                    "rate limiting needs ctx.with_now_ms(...) (or handle_http); disable it explicitly in Limits to dispatch without a clock",
-                ))
+                // Masked like every internal error; the cause is a
+                // server misconfiguration, not caller information.
+                return outcome(envelope_err(masked_internal_error()))
             }
             .Some(now_ms) => {
-                if r.consume_rate(ctx.clone(), name.clone(), cost, now_ms) is .Some(denied) {
-                    return denied
+                if r.consume_rate(ctx, name, cost, now_ms) is .Some(denied) {
+                    return outcome(denied)
                 }
             }
         }
     }
     for hook in r.hooks {
-        match hook(name.clone(), ctx.clone()) {
+        match hook(name, ctx) {
             .Ok(_) => {}
-            .Err(e) => return envelope_err(e),
+            .Err(e) => return outcome(envelope_err(sanitize_hook_error(e))),
         }
     }
     if found is .None {
-        let shown = if name.len() > 128 {
-            "no such procedure".clone()
-        } else {
-            "no such procedure: ${name}"
-        }
-        return envelope_err(err_not_found(shown))
+        // The probed name is never echoed back.
+        return outcome(envelope_err(err_not_found("no such procedure")))
     }
     let proc = found ?? procedure(name, s_any(), s_any(), unreachable_handler)
-    if auth_denial(proc.auth, ctx.clone()) is .Some(denied) {
-        return envelope_err(denied)
+    if auth_denial(proc.auth, ctx) is .Some(denied) {
+        return outcome(envelope_err(denied))
     }
-    if value_exceeds(input.clone(), r.limits.max_value_nodes) {
-        return envelope_err(err_bad_request("input exceeds the maximum size"))
+    // Size before idempotency: fingerprinting encodes the params,
+    // so an oversized input must be rejected before that work.
+    if value_exceeds(input, r.limits.max_value_nodes) {
+        return outcome(envelope_err(err_bad_request("input exceeds the maximum size")))
     }
-    match validate_capped(proc.input, input.clone(), r.limits.max_details) {
+    let idem_store_key = ""
+    let idem_fingerprint = ""
+    if idem_key is .Some(key) {
+        if !valid_idempotency_key(key) {
+            return outcome(envelope_err(err_bad_request(
+                "idempotency_key must be 1..=128 bytes of letters, digits, '_', '-', '.', ':'",
+            )))
+        }
+        match proc.kind {
+            .Query => {
+                return outcome(envelope_err(err_bad_request(
+                    "idempotency_key is only for mutations; queries are safe to retry",
+                )))
+            }
+            .Mutation => {}
+        }
+        if !caller_is_identified(ctx) {
+            // Every address-less anonymous caller shares one
+            // identity; storing under it would replay one caller's
+            // envelope to another (and let strangers conflict-DoS
+            // the key). Fail closed instead.
+            return outcome(envelope_err(err_bad_request(
+                "idempotency_key requires an identified caller (signed-in principal or remote address)",
+            )))
+        }
+        if value_has_non_finite(input) {
+            return outcome(envelope_err(err_bad_request(
+                "input contains a non-finite float",
+            )))
+        }
+        idem_store_key = "i|${caller_identity(ctx)}|${proc.name}|${key}"
+        idem_fingerprint = fingerprint(canonical_encode(input))
+        let existing = r.idem.get_cloned(idem_store_key)
+        if existing is .Some(record) {
+            // A record stored without a clock has unknown age: once
+            // a clock is available it is treated as expired rather
+            // than replaying forever.
+            let expired = ctx.now_ms is .Some(now_ms)
+                && (!record.has_clock
+                    || (now_ms >= record.stored_ms
+                        && now_ms - record.stored_ms > r.limits.idempotency_ttl_ms))
+            if expired {
+                let _expired = r.idem.remove(idem_store_key)
+                r.idem_bytes = r.idem_bytes - record.size
+            } else if record.fingerprint != idem_fingerprint {
+                return outcome(envelope_err(rpc_error(
+                    "idempotency_conflict",
+                    "this idempotency key was already used with different params",
+                )))
+            } else {
+                return outcome(envelope_from_value(record.answer))
+            }
+        }
+    }
+    if value_has_non_finite(input) {
+        return outcome(envelope_err(rpc_error_details(
+            "invalid_input",
+            "input failed validation",
+            ["$: non-finite floats are not valid here"],
+        )))
+    }
+    match validate_capped(proc.input, input, r.limits.max_details) {
         .Ok(_) => {}
         .Err(problems) => {
-            return envelope_err(rpc_error_details(
+            return outcome(envelope_err(rpc_error_details(
                 "invalid_input",
-                "input for ${proc.name} failed validation",
+                "input failed validation",
                 problems,
-            ))
+            )))
         }
     }
     let handler = proc.handler
-    match handler(input.clone(), ctx.clone()) {
-        .Err(e) => envelope_err(e),
-        .Ok(result) => {
-            if value_exceeds(result.clone(), r.limits.max_value_nodes) {
-                envelope_err(rpc_error(
-                    "invalid_output",
-                    "output of ${proc.name} exceeds the maximum size",
-                ))
+    let result = match handler(input.clone(), ctx.clone()) {
+        .Err(e) => {
+            let clean = sanitize_handler_error(e)
+            let completed = clean.code != "internal"
+            CallOutcome { env: envelope_err(clean), completed: completed }
+        }
+        .Ok(value) => {
+            if value_exceeds(value.clone(), r.limits.max_value_nodes)
+                || value_has_non_finite(value)
+            {
+                outcome(envelope_err(masked_internal_error()))
             } else {
-                match validate_capped(proc.output, result.clone(), r.limits.max_details) {
-                    .Ok(_) => envelope_ok(result),
-                    .Err(problems) => envelope_err(rpc_error_details(
-                        "invalid_output",
-                        "output of ${proc.name} failed validation",
-                        problems,
-                    )),
+                match validate_capped(proc.output, value.clone(), r.limits.max_details) {
+                    .Ok(_) => CallOutcome {
+                        env: envelope_ok(prune_to_schema(proc.output, value)),
+                        completed: true,
+                    },
+                    // Output schema details describe server internals;
+                    // the client gets only a generic internal error.
+                    .Err(_) => outcome(envelope_err(masked_internal_error())),
                 }
             }
         }
+    }
+    if idem_key is .Some(_) && result.completed {
+        r.store_idem(idem_store_key, idem_fingerprint, result.env, ctx)
+    }
+    result
+}
+
+/// Canonical encoding for idempotency fingerprints: object keys
+/// sorted recursively, so semantically identical params fingerprint
+/// alike regardless of the order the client serialized them in.
+/// Depth is bounded by the input size check that runs first.
+fn canonical_encode(value: Value) -> str {
+    match value {
+        .List(items) => {
+            let out = "["
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push(",")
+                }
+                out.push(canonical_encode(items[i]))
+            }
+            out.push("]")
+            out
+        }
+        .Object(fields) => {
+            let keys = Vec.new<str>()
+            for key in fields.keys_view() {
+                keys.push(key.clone())
+            }
+            keys.sort()
+            let out = "{"
+            for i in 0..keys.len() {
+                if i > 0 {
+                    out.push(",")
+                }
+                out.push(encode(v_text(keys[i])))
+                out.push(":")
+                out.push(canonical_encode(fields.get_cloned(keys[i]) ?? .Null))
+            }
+            out.push("}")
+            out
+        }
+        _ => encode(value),
+    }
+}
+
+fn parse_u64_text(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 48 && b <= 57 {
+            n = n * 10 + (b - 48).to_u64()
+        }
+    }
+    n
+}
+
+fn Registry.store_idem(
+    mut r: Registry,
+    store_key: str,
+    fingerprint_value: str,
+    env: Envelope,
+    ctx: Ctx,
+) {
+    let answer = env.to_value()
+    let size = encode(answer).len() + store_key.len()
+    if size > r.limits.max_idempotency_store_bytes {
+        // One answer bigger than the whole store budget is not
+        // retained; its replay re-executes. Storing it would evict
+        // every other record and still overflow.
+        return
+    }
+    let previous = r.idem.get_cloned(store_key)
+    if previous is .Some(old) {
+        r.idem_bytes = r.idem_bytes - old.size
+    }
+    r.idem_seq = r.idem_seq + 1
+    let seq = r.idem_seq
+    r.idem_order.push("${seq}|${store_key}")
+    let record = IdemRecord {
+        fingerprint: fingerprint_value.clone(),
+        answer: answer,
+        stored_ms: ctx.now_ms ?? 0,
+        has_clock: ctx.now_ms is .Some(_),
+        size: size,
+        seq: seq,
+    }
+    r.idem.insert(store_key.clone(), record)
+    r.idem_bytes = r.idem_bytes + size
+    // Bounded store: evict oldest first until both the record
+    // count and the byte budget fit. The order list may hold keys
+    // already expired; skip those. Eviction advances a head index
+    // (amortized O(1)) and compacts the list occasionally.
+    loop {
+        if r.idem.len() <= r.limits.max_idempotency_records
+            && r.idem_bytes <= r.limits.max_idempotency_store_bytes
+        {
+            break
+        }
+        if r.idem_order_head >= r.idem_order.len() {
+            break
+        }
+        let entry = r.idem_order[r.idem_order_head].clone()
+        r.idem_order_head = r.idem_order_head + 1
+        // Entries are "<seq>|<store key>"; a stale entry (record
+        // replaced or expired since) is skipped.
+        let split_at = entry.len()
+        for i in 0..entry.len() {
+            if entry.byte(i) == 124 && split_at == entry.len() {
+                split_at = i
+            }
+        }
+        if split_at < entry.len() {
+            let entry_seq = parse_u64_text(entry[0..split_at])
+            let oldest = entry[split_at + 1..entry.len()].clone()
+            let current = r.idem.get_cloned(oldest)
+            if current is .Some(record) && record.seq == entry_seq && oldest != store_key {
+                let evicted = r.idem.remove(oldest)
+                if evicted is .Some(old) {
+                    r.idem_bytes = r.idem_bytes - old.size
+                }
+            }
+        }
+    }
+    if r.idem_order_head > 4096 && r.idem_order_head * 2 > r.idem_order.len() {
+        r.idem_order = r.idem_order.slice(r.idem_order_head, r.idem_order.len())
+        r.idem_order_head = 0
+    }
+}
+
+/// Rebuild an envelope from its stored value form.
+fn envelope_from_value(value: Value) -> Envelope {
+    let ok = (value.get("ok") ?? v_bool(false)).as_bool() ?? false
+    if ok {
+        envelope_ok(value.get("result") ?? v_null())
+    } else {
+        let error = value.get("error") ?? v_obj()
+        let code = (error.get("code") ?? v_text("internal")).as_text() ?? "internal"
+        let message = (error.get("message") ?? v_text("internal error")).as_text()
+            ?? "internal error"
+        let details = Vec.new<str>()
+        for item in (error.get("details") ?? v_list([])).as_list() ?? [] {
+            details.push(item.as_text() ?? "")
+        }
+        envelope_err(rpc_error_details(code, message, details))
     }
 }
 
@@ -894,21 +1720,45 @@ pub fn Registry.call_json(mut r: Registry, name: str, input_json: str, ctx: Ctx)
         )).to_json()
     }
     match decode(input_json) {
-        .Err(msg) => envelope_err(err_bad_request(msg)).to_json(),
+        .Err(msg) => {
+            // Undecodable input is charged like any other
+            // pre-dispatch rejection: decoding is work, and free
+            // malformed traffic is a probing amplifier.
+            if r.charge_rejection(ctx, name) is .Some(denied) {
+                denied.to_json()
+            } else {
+                envelope_err(err_bad_request(msg)).to_json()
+            }
+        }
         .Ok(input) => r.call(name, input, ctx).to_json(),
     }
 }
 
 /// Handle one request document and answer envelope JSON text.
 ///
-/// A request is an object: {"method":"math.add","params":{...},"id":1}.
-/// `params` defaults to null when absent; `id` must be short text or
-/// an integer and is echoed when present. A top-level array is a
-/// batch: each element is handled in order (each consumes rate-limit
-/// quota) and the answer is an array of envelopes. An empty batch is
+/// A request is an object:
+/// {"v":1,"method":"math.add","params":{...},"id":1}. `v` may be
+/// omitted (read as 1); any other version, an unknown request field,
+/// or a `schema_hash` that does not match this registry is rejected
+/// explicitly instead of being silently misread. `params` defaults
+/// to null when absent; `id` must be short text or an integer and is
+/// echoed when present; `idempotency_key` makes a mutation safe to
+/// retry (see `call_idempotent`). A top-level array is a batch: each
+/// element is handled in order (each consumes rate-limit quota) and
+/// the answer is an array of per-item envelopes — a batch is not
+/// atomic, and each item reports its own outcome. An empty batch is
 /// an error, and a batch larger than `max_batch_items` is rejected
-/// whole without executing any item. Bodies larger than
-/// `max_body_bytes` are rejected before decoding.
+/// whole without executing any item. The total batch answer is
+/// bounded by `max_batch_response_bytes`: once the answers so far
+/// exceed it, remaining items are not executed and answer
+/// `payload_too_large`. Requests rejected before dispatch
+/// (undecodable body, malformed shape, bad version, schema-hash
+/// mismatch, empty/oversized batch) are charged one rate-limit unit
+/// like any other call, so malformed probing is not free; auth
+/// hooks run for well-formed requests, including unknown procedure
+/// names, but not for these shape rejections. Bodies larger than
+/// `max_body_bytes` are rejected before decoding, and duplicate JSON
+/// keys are rejected by the decoder.
 ///
 /// For HTTP, use `handle_http` instead: it enforces method,
 /// content-type, and CSRF rules that a bare body cannot express.
@@ -920,8 +1770,14 @@ pub fn Registry.handle(mut r: Registry, request_json: str, ctx: Ctx) -> str {
         )).to_json()
     }
     match decode(request_json) {
-        .Err(msg) => envelope_err(err_bad_request(msg)).to_json(),
-        .Ok(request) => encode(r.handle_value(request, ctx)),
+        .Err(msg) => {
+            if r.charge_rejection(ctx, "") is .Some(denied) {
+                denied.to_json()
+            } else {
+                envelope_err(err_bad_request(msg)).to_json()
+            }
+        }
+        .Ok(request) => encode_answer(r.handle_value(request, ctx)),
     }
 }
 
@@ -929,16 +1785,46 @@ fn Registry.handle_value(mut r: Registry, request: Value, ctx: Ctx) -> Value {
     match request {
         .List(items) => {
             if items.len() == 0 {
-                return envelope_err(err_bad_request("a batch request must not be empty")).to_value()
+                return r.reject(ctx, "", envelope_err(err_bad_request(
+                    "a batch request must not be empty",
+                )), .None)
             }
             if items.len() > r.limits.max_batch_items {
-                return envelope_err(err_bad_request(
+                return r.reject(ctx, "", envelope_err(err_bad_request(
                     "batch of ${items.len()} items exceeds the maximum of ${r.limits.max_batch_items}",
-                )).to_value()
+                )), .None)
             }
             let answers = Vec.new<Value>()
+            let total_bytes: u64 = 0
+            let stopped = false
             for item in items {
-                answers.push(r.handle_one(item, ctx.clone()))
+                if stopped {
+                    // Not executed: the batch answer budget is spent.
+                    // Echo a valid id so the client can correlate.
+                    let item_id = item.get("id")
+                    let echo: Option<Value> = match item_id {
+                        .Some(id_value) => {
+                            if valid_request_id(id_value, r.limits.max_id_bytes) {
+                                item_id
+                            } else {
+                                .None
+                            }
+                        }
+                        .None => .None,
+                    }
+                    let env = envelope_err(rpc_error(
+                        "payload_too_large",
+                        "batch response size limit reached; split the batch",
+                    ))
+                    answers.push(with_optional_id(env, echo).to_value())
+                } else {
+                    let answer = r.handle_one(item, ctx)
+                    total_bytes = total_bytes + encode(answer).len()
+                    answers.push(answer)
+                    if total_bytes > r.limits.max_batch_response_bytes {
+                        stopped = true
+                    }
+                }
             }
             v_list(answers)
         }
@@ -946,27 +1832,103 @@ fn Registry.handle_value(mut r: Registry, request: Value, ctx: Ctx) -> Value {
     }
 }
 
+/// Answer a pre-dispatch rejection, charged one rate-limit unit
+/// (see `charge_rejection`): when the caller's bucket is full the
+/// answer is `rate_limited` instead of the original rejection.
+fn Registry.reject(
+    mut r: Registry,
+    ctx: Ctx,
+    charge_name: str,
+    env: Envelope,
+    id: Option<Value>,
+) -> Value {
+    if r.charge_rejection(ctx, charge_name) is .Some(denied) {
+        with_optional_id(denied, id).to_value()
+    } else {
+        with_optional_id(env, id).to_value()
+    }
+}
+
 fn Registry.handle_one(mut r: Registry, request: Value, ctx: Ctx) -> Value {
+    // Name used for the rate-limit charge on shape rejections.
+    let charge_name = (request.get("method") ?? .Null).as_text() ?? ""
     let id = request.get("id")
     if id is .Some(id_value) {
         if !valid_request_id(id_value, r.limits.max_id_bytes) {
-            return envelope_err(err_bad_request(
+            // The invalid id itself is never echoed.
+            return r.reject(ctx, charge_name, envelope_err(err_bad_request(
                 "request 'id' must be an integer or text of at most ${r.limits.max_id_bytes} bytes",
-            )).to_value()
+            )), .None)
+        }
+    }
+    // Strict request shape: unknown fields are rejected, never
+    // ignored, so a field from a newer protocol cannot be misread.
+    match request {
+        .Object(fields) => {
+            for key in fields.keys_view() {
+                let known = key == "v" || key == "method" || key == "params"
+                    || key == "id" || key == "idempotency_key"
+                    || key == "schema_hash"
+                if !known {
+                    return r.reject(ctx, charge_name, envelope_err(err_bad_request(
+                        "a request may only carry v, method, params, id, idempotency_key, and schema_hash",
+                    )), id)
+                }
+            }
+        }
+        _ => {
+            return r.reject(ctx, charge_name, envelope_err(err_bad_request(
+                "a request must be an object",
+            )), id)
+        }
+    }
+    let version = request.get("v")
+    if version is .Some(v_value) {
+        let parsed = v_value.as_int()
+        if parsed is .None || (parsed ?? 0) != protocol_version().to_i64() {
+            return r.reject(ctx, charge_name, envelope_err(rpc_error(
+                "version_unsupported",
+                "this server speaks wire protocol version ${protocol_version()}",
+            )), id)
+        }
+    }
+    let hash = request.get("schema_hash")
+    if hash is .Some(hash_value) {
+        let presented = hash_value.as_text()
+        if presented is .None || (presented ?? "") != r.schema_hash_cached() {
+            return r.reject(ctx, charge_name, envelope_err(rpc_error(
+                "version_unsupported",
+                "the client's schema does not match this server; regenerate the stub",
+            )), id)
         }
     }
     let method = request.get("method")
     if method is .None || (method ?? .Null).as_text() is .None {
-        let env = envelope_err(err_bad_request("a request needs a text 'method' field"))
-        return with_optional_id(env, id).to_value()
+        return r.reject(ctx, charge_name, envelope_err(err_bad_request(
+            "a request needs a text 'method' field",
+        )), id)
     }
     let name = (method ?? .Null).as_text() ?? ""
     if !valid_proc_name(name) {
-        let env = envelope_err(err_bad_request("invalid procedure name"))
-        return with_optional_id(env, id).to_value()
+        return r.reject(ctx, charge_name, envelope_err(err_bad_request(
+            "invalid procedure name",
+        )), id)
     }
     let params = request.get("params") ?? .Null
-    let env = r.call(name, params, ctx)
+    let idem = request.get("idempotency_key")
+    let env = match idem {
+        .Some(key_value) => {
+            let key = key_value.as_text()
+            if key is .None {
+                return r.reject(ctx, name, envelope_err(err_bad_request(
+                    "idempotency_key must be text",
+                )), id)
+            } else {
+                r.call_idempotent(name, params, ctx, key ?? "")
+            }
+        }
+        .None => r.call(name, params, ctx),
+    }
     with_optional_id(env, id).to_value()
 }
 
