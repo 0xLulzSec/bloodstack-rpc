@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## [Unreleased]
+
+## [0.2.0] - 2027-01-01
 
 - Audit fixes: UTF-8-boundary-safe slicing in codegen name shaping
   (`name_parts`/`snake_case`/`js_literal`), transport `ascii_lower`,
@@ -131,7 +133,9 @@
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
 
+
 ## 0.1.0
+
 
 - Typed procedure registry with name and duplicate checks.
 - Schema validation for inputs and outputs: primitives with ranges and
