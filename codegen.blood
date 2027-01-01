@@ -227,6 +227,21 @@ fn quoted_comment(s: str) -> str {
 }
 
 /// Detect two procedures shaping to the same stub identifier.
+/// Generated stubs cover unary procedures only. A registry that
+/// also carries streaming/subscription/upload procedures fails
+/// generation instead of emitting a stub that silently omits them
+/// (the schema hash already covers them, so a stale stub handshake
+/// fails closed too).
+fn stream_stub_problem(r: Registry) -> Option<str> {
+    if r.stream_order.len() > 0 {
+        .Some(
+            "generated stubs do not cover streaming/subscription/upload procedures yet; split the registry or drive those procedures through the session API",
+        )
+    } else {
+        .None
+    }
+}
+
 fn stub_collision(r: Registry, shape: str) -> Option<str> {
     let seen = Map.new<str, str>()
     for name in r.order {
@@ -344,6 +359,9 @@ pub fn gen_js_client(r: Registry) -> Result<str, RpcError> {
 /// Generate a JavaScript ES-module client posting to `url` by
 /// default; callers may still override it per client.
 pub fn gen_js_client_at(r: Registry, url: str) -> Result<str, RpcError> {
+    if stream_stub_problem(r) is .Some(problem) {
+        return .Err(err_bad_request(problem))
+    }
     if stub_collision(r, "camel") is .Some(problem) {
         return .Err(err_bad_request(problem))
     }
@@ -1074,6 +1092,9 @@ fn blood_prelude(namespace_name: str, hash: str) -> str {
 /// `Client.<name>_with(c, input, idempotency_key)` (empty key for
 /// none; mutations only on the server).
 pub fn gen_blood_client(r: Registry, namespace_name: str) -> Result<str, RpcError> {
+    if stream_stub_problem(r) is .Some(problem) {
+        return .Err(err_bad_request(problem))
+    }
     if !valid_namespace(namespace_name) {
         return .Err(err_bad_request(
             "invalid client namespace: use 1..=64 bytes of lowercase letters, digits, and '_', starting with a letter or '_'",
@@ -1227,6 +1248,9 @@ fn ts_type(schema: Schema) -> str {
 /// collisions as the JS stub, including a `then` method that
 /// would make the client a thenable.
 pub fn gen_ts_client(r: Registry) -> Result<str, RpcError> {
+    if stream_stub_problem(r) is .Some(problem) {
+        return .Err(err_bad_request(problem))
+    }
     if stub_collision(r, "camel") is .Some(problem) {
         return .Err(err_bad_request(problem))
     }
@@ -1596,6 +1620,9 @@ fn py_client_source() -> str {
 /// `idempotency_key=` keyword. Fails on identifier collisions or
 /// a TypedDict hint reused for two different schemas.
 pub fn gen_python_client(r: Registry) -> Result<str, RpcError> {
+    if stream_stub_problem(r) is .Some(problem) {
+        return .Err(err_bad_request(problem))
+    }
     if stub_collision(r, "snake") is .Some(problem) {
         return .Err(err_bad_request(problem))
     }

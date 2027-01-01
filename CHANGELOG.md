@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Streaming responses, subscriptions, and chunked uploads
+  (`stream.blood`): pull-based producer with credit backpressure,
+  host-published subscription queues with slow-consumer
+  termination, and sequenced canonical-base64 upload assembly, all
+  bounded by `StreamLimits` (chunk/total bytes, counts, sessions,
+  queue, deadline, operations), owned per caller with auth
+  re-checked per operation, and fail-closed on cap, framing, or
+  sequence violations. Strict NDJSON frame codec for stream and
+  upload-chunk frames. Handler capture via `procedure_with_state` /
+  `Procedure.capture` and the `_with_state` stream constructors.
+  `describe` and the schema hash cover stream procedures; stub
+  generation fails closed instead of omitting them. Integrated
+  `main` v0.2.1 (Blood 0.0.29) into the hardening branch.
+
 - Audit 2026-12-31 (RPC-01..06 + Rumi P2): `s_int` now enforces the
   JS safe-integer range in validation, registration (`schema_problem`
   rejects wider declared bounds), and the generated Blood stub;
@@ -16,6 +30,14 @@
   count is capped at 128, long procedure names fingerprint into
   their rate bucket, and no `to_str() ?? ""` fallback remains.
   CI actions are SHA-pinned on ubuntu-24.04.
+
+## [0.2.1] - 2027-01-01
+
+### Changed
+
+- Workspace toolchain pin moved from Blood 0.0.28 to Blood 0.0.29; package patch version bumped for the 0.0.29 retest. SHA256SUMS regenerated (workflow file excluded; it is landed separately).
+
+## [0.2.0] - 2027-01-01
 
 - Audit fixes: UTF-8-boundary-safe slicing in codegen name shaping
   (`name_parts`/`snake_case`/`js_literal`), transport `ascii_lower`,

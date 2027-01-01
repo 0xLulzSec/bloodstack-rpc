@@ -1,0 +1,1820 @@
+namespace bloodstack_rpc
+
+// Streaming responses, subscriptions, and chunked uploads.
+//
+// The unary dispatcher (rpc.blood) speaks one request document ->
+// one envelope document. This file adds the three long-lived shapes
+// on the same registry, auth, rate-limit, schema, and error rules:
+//
+//   - Streaming response: a producer handler is pulled one chunk at
+//     a time (`open_stream` -> `stream_next` ... -> End). Pull, not
+//     push, is the backpressure contract: the producer is never
+//     called without a credit (`stream_grant`), so a slow consumer
+//     cannot make the server buffer or compute ahead. Credits are
+//     capped; a chunk consumes one, `Pending`/`End` consume none.
+//   - Subscription: the host publishes events (`publish`, host-side
+//     only -- it is never reachable from the wire) into each
+//     subscriber's bounded queue; the subscriber drains with
+//     `subscription_poll`. A subscriber whose queue is full at
+//     publish time is terminated (slow consumer, fail-closed)
+//     instead of buffering without bound or blocking publishers.
+//   - Upload: a client sends base64 chunks in sequence
+//     (`open_upload` -> `upload_chunk` ... -> `finish_upload`).
+//     Chunks are size-checked before decoding, sequence-checked
+//     (identical duplicates are acknowledged, conflicting duplicates
+//     and corrupt framing close the session), and the assembled
+//     bytes reach the handler only on a complete finish.
+//
+// Every session is bounded on every axis by `StreamLimits`: chunk
+// bytes, chunk/event count, total bytes, queue bytes, concurrent
+// sessions (registry-wide and per caller), session operations, and
+// a hard deadline. An endless producer hits the chunk/byte cap, a
+// producer that only ever answers `Pending` hits the deadline or
+// the operation cap, and an upload past its cap is closed before
+// its handler can run. Sessions are owned: only the caller identity
+// that opened one may pull, poll, feed, finish, or cancel it, and
+// auth is re-checked on every operation, so a revoked role closes
+// the session instead of riding the opening check forever. Opening
+// a session goes through the same rate limiter, auth hooks,
+// existence masking, input size/schema validation, and minimal
+// error details as a unary call, and needs `ctx.with_now_ms(...)`
+// (the deadline clock); without a clock opening fails closed.
+//
+// Handlers capture state exactly like unary procedures: the
+// `_with_state` constructors bind a `Value` the dispatcher clones
+// into every producer/authorizer/uploader call.
+//
+// The host owns the socket: it moves frames (see
+// `stream_frame_json` / `parse_stream_frame` and the upload-chunk
+// frame pair for a strict NDJSON-friendly framing) between its
+// transport and these calls, paces polling, and supplies `Ctx` from
+// verified credentials. Session ids are unguessable enough to route
+// by, but they are not secrets: ownership is enforced against the
+// caller identity on every operation, so a guessed id gains another
+// caller nothing.
+
+// ---------- limits ----------
+
+/// Resource bounds for streaming, subscription, and upload
+/// sessions. Every field has a safe default; `set_stream_limits`
+/// validates and installs a custom set. Lowering a limit takes
+/// effect on live sessions at their next operation (fail-closed).
+pub struct StreamLimits {
+    /// Largest single chunk/event, in encoded JSON bytes (stream and
+    /// subscription) or decoded bytes (upload).
+    pub max_chunk_bytes: u64
+    /// Largest number of chunks one streaming response may deliver.
+    pub max_stream_chunks: u64
+    /// Largest total encoded bytes one streaming response may deliver.
+    pub max_stream_bytes: u64
+    /// Largest assembled upload, in decoded bytes.
+    pub max_upload_bytes: u64
+    /// Largest number of chunks one upload may carry.
+    pub max_upload_chunks: u64
+    /// Largest number of live sessions in the registry.
+    pub max_sessions: u64
+    /// Largest number of live sessions one caller may hold.
+    pub max_sessions_per_caller: u64
+    /// Largest number of queued events per subscriber.
+    pub max_queue_events: u64
+    /// Largest queued bytes per subscriber, in encoded JSON bytes.
+    pub max_queue_bytes: u64
+    /// Hard session lifetime from opening, in milliseconds.
+    pub max_session_ms: u64
+    /// Largest number of operations (pull/poll/chunk/grant) one
+    /// session may serve; bounds Pending/poll spinning.
+    pub max_session_ops: u64
+}
+
+pub fn StreamLimits.default() -> StreamLimits {
+    StreamLimits {
+        max_chunk_bytes: 65536,
+        max_stream_chunks: 1024,
+        max_stream_bytes: 4194304,
+        max_upload_bytes: 16777216,
+        max_upload_chunks: 4096,
+        max_sessions: 256,
+        max_sessions_per_caller: 32,
+        max_queue_events: 128,
+        max_queue_bytes: 1048576,
+        max_session_ms: 300000,
+        max_session_ops: 100000,
+    }
+}
+
+fn stream_limits_problem(l: StreamLimits) -> Option<str> {
+    if l.max_chunk_bytes == 0 { return .Some("max_chunk_bytes must be positive") }
+    if l.max_stream_chunks == 0 { return .Some("max_stream_chunks must be positive") }
+    if l.max_stream_bytes == 0 { return .Some("max_stream_bytes must be positive") }
+    if l.max_upload_bytes == 0 { return .Some("max_upload_bytes must be positive") }
+    if l.max_upload_chunks == 0 { return .Some("max_upload_chunks must be positive") }
+    if l.max_sessions == 0 { return .Some("max_sessions must be positive") }
+    if l.max_sessions_per_caller == 0 {
+        return .Some("max_sessions_per_caller must be positive")
+    }
+    if l.max_queue_events == 0 { return .Some("max_queue_events must be positive") }
+    if l.max_queue_bytes == 0 { return .Some("max_queue_bytes must be positive") }
+    if l.max_session_ms == 0 { return .Some("max_session_ms must be positive") }
+    if l.max_session_ops == 0 { return .Some("max_session_ops must be positive") }
+    // Generous upper bounds: a limit near u64 max is a disabled
+    // limit (and risks overflow in the accounting), so refuse it.
+    if l.max_chunk_bytes > 16777216 {
+        return .Some("max_chunk_bytes must be at most 16 MiB")
+    }
+    if l.max_stream_chunks > 1000000 {
+        return .Some("max_stream_chunks must be at most 1000000")
+    }
+    if l.max_stream_bytes > 268435456 {
+        return .Some("max_stream_bytes must be at most 256 MiB")
+    }
+    if l.max_upload_bytes > 268435456 {
+        return .Some("max_upload_bytes must be at most 256 MiB")
+    }
+    if l.max_upload_chunks > 1000000 {
+        return .Some("max_upload_chunks must be at most 1000000")
+    }
+    if l.max_sessions > 100000 {
+        return .Some("max_sessions must be at most 100000")
+    }
+    if l.max_sessions_per_caller > l.max_sessions {
+        return .Some("max_sessions_per_caller must not exceed max_sessions")
+    }
+    if l.max_queue_events > 100000 {
+        return .Some("max_queue_events must be at most 100000")
+    }
+    if l.max_queue_bytes > 67108864 {
+        return .Some("max_queue_bytes must be at most 64 MiB")
+    }
+    if l.max_session_ms > 86400000 {
+        return .Some("max_session_ms must be at most one day")
+    }
+    if l.max_session_ops > 10000000 {
+        return .Some("max_session_ops must be at most 10000000")
+    }
+    .None
+}
+
+pub fn Registry.set_stream_limits(
+    mut r: Registry,
+    limits: StreamLimits,
+) -> Result<(), RpcError> {
+    match stream_limits_problem(limits) {
+        .Some(problem) => .Err(err_bad_request("invalid stream limits: ${problem}")),
+        .None => {
+            r.stream_limits = limits.clone()
+            .Ok(())
+        }
+    }
+}
+
+pub fn Registry.stream_limits(r: Registry) -> StreamLimits {
+    r.stream_limits.clone()
+}
+
+// ---------- procedure definitions ----------
+
+pub enum StreamKind {
+    /// Pull-based streaming response.
+    Response
+    /// Host-published events into a bounded subscriber queue.
+    Subscription
+    /// Chunked client upload assembled server-side.
+    Upload
+}
+
+fn stream_kind_name(kind: StreamKind) -> str {
+    match kind {
+        .Response => "stream",
+        .Subscription => "subscription",
+        .Upload => "upload",
+    }
+}
+
+/// What a streaming producer answers for one pull: the next chunk,
+/// no chunk yet (retry later; no credit is consumed and the
+/// sequence does not advance), or the end of the stream.
+pub enum StreamStep {
+    Chunk(Value)
+    Pending
+    End
+}
+
+/// One frame of a streaming response as the consumer sees it, plus
+/// the client->server control frames (`Grant`, `Cancel`) and the
+/// terminal `Error` frame the framing codec carries. `stream_next`
+/// only ever returns `Chunk`, `Pending`, `Backpressure`, or `End`.
+pub enum StreamFrame {
+    Chunk { seq: u64, data: Value }
+    Pending { seq: u64 }
+    /// No credit: the producer was not called. Grant more to proceed.
+    Backpressure { seq: u64, credits: u64 }
+    End { chunks: u64, bytes: u64 }
+    Grant { credits: u64 }
+    Cancel
+    Error { code: str, message: str }
+}
+
+pub struct StreamProcedure {
+    name: str
+    description: str
+    kind: StreamKind
+    input: Schema
+    output: Schema
+    auth: Auth
+    cost: u64
+    version: u64
+    deprecated: bool
+    state: Value
+    producer: Option<fn(Value, Ctx, u64) -> Result<StreamStep, RpcError>>
+    producer_state: Option<fn(Value, Ctx, Value, u64) -> Result<StreamStep, RpcError>>
+    authorizer: Option<fn(Value, Ctx) -> Result<(), RpcError>>
+    authorizer_state: Option<fn(Value, Ctx, Value) -> Result<(), RpcError>>
+    uploader: Option<fn(Value, Ctx, Vec<u8>) -> Result<Value, RpcError>>
+    uploader_state: Option<fn(Value, Ctx, Value, Vec<u8>) -> Result<Value, RpcError>>
+}
+
+fn stream_procedure_base(
+    name: str,
+    kind: StreamKind,
+    input: Schema,
+    output: Schema,
+) -> StreamProcedure {
+    StreamProcedure {
+        name: name.clone(),
+        description: "",
+        kind: kind.clone(),
+        input: input.clone(),
+        output: output.clone(),
+        auth: .Authenticated,
+        cost: 1,
+        version: 1,
+        deprecated: false,
+        state: .Null,
+        producer: .None,
+        producer_state: .None,
+        authorizer: .None,
+        authorizer_state: .None,
+        uploader: .None,
+        uploader_state: .None,
+    }
+}
+
+/// A streaming response: `producer(input, ctx, seq)` is pulled for
+/// chunk `seq` (0-based) and answers `StreamStep.Chunk(value)`,
+/// `.Pending`, or `.End`. Each chunk is validated against
+/// `chunk_schema` and pruned before delivery. Requires a signed-in
+/// caller until `.public()` says otherwise.
+pub fn stream_procedure(
+    name: str,
+    input: Schema,
+    chunk_schema: Schema,
+    producer: fn(Value, Ctx, u64) -> Result<StreamStep, RpcError>,
+) -> StreamProcedure {
+    let proc = stream_procedure_base(name, .Response, input, chunk_schema)
+    proc.producer = .Some(producer)
+    proc
+}
+
+/// Streaming response with captured state, cloned into every pull
+/// as the producer's third argument. See `procedure_with_state`.
+pub fn stream_procedure_with_state(
+    name: str,
+    input: Schema,
+    chunk_schema: Schema,
+    state: Value,
+    producer: fn(Value, Ctx, Value, u64) -> Result<StreamStep, RpcError>,
+) -> StreamProcedure {
+    let proc = stream_procedure_base(name, .Response, input, chunk_schema)
+    proc.state = state.clone()
+    proc.producer_state = .Some(producer)
+    proc
+}
+
+/// A subscription: `authorizer(input, ctx)` runs once at subscribe
+/// time (after auth and input validation) and may deny with an
+/// error; afterwards the host publishes events validated against
+/// `event_schema` with `Registry.publish`. Subscribers with
+/// different filters need different procedure names -- publish
+/// delivers to every live subscriber of the name.
+pub fn subscription_procedure(
+    name: str,
+    input: Schema,
+    event_schema: Schema,
+    authorizer: fn(Value, Ctx) -> Result<(), RpcError>,
+) -> StreamProcedure {
+    let proc = stream_procedure_base(name, .Subscription, input, event_schema)
+    proc.authorizer = .Some(authorizer)
+    proc
+}
+
+/// Subscription with captured state for the authorizer.
+pub fn subscription_procedure_with_state(
+    name: str,
+    input: Schema,
+    event_schema: Schema,
+    state: Value,
+    authorizer: fn(Value, Ctx, Value) -> Result<(), RpcError>,
+) -> StreamProcedure {
+    let proc = stream_procedure_base(name, .Subscription, input, event_schema)
+    proc.state = state.clone()
+    proc.authorizer_state = .Some(authorizer)
+    proc
+}
+
+/// A chunked upload: `uploader(meta, ctx, bytes)` runs once, on a
+/// complete `finish_upload`, with the assembled bytes; its result
+/// is validated against `result_schema`. It never runs for an
+/// incomplete, oversized, or aborted upload.
+pub fn upload_procedure(
+    name: str,
+    meta_schema: Schema,
+    result_schema: Schema,
+    uploader: fn(Value, Ctx, Vec<u8>) -> Result<Value, RpcError>,
+) -> StreamProcedure {
+    let proc = stream_procedure_base(name, .Upload, meta_schema, result_schema)
+    proc.uploader = .Some(uploader)
+    proc
+}
+
+/// Chunked upload with captured state for the uploader.
+pub fn upload_procedure_with_state(
+    name: str,
+    meta_schema: Schema,
+    result_schema: Schema,
+    state: Value,
+    uploader: fn(Value, Ctx, Value, Vec<u8>) -> Result<Value, RpcError>,
+) -> StreamProcedure {
+    let proc = stream_procedure_base(name, .Upload, meta_schema, result_schema)
+    proc.state = state.clone()
+    proc.uploader_state = .Some(uploader)
+    proc
+}
+
+pub fn StreamProcedure.describe(p: StreamProcedure, description: str) -> StreamProcedure {
+    let copy = p.clone()
+    copy.description = description.clone()
+    copy
+}
+
+pub fn StreamProcedure.public(p: StreamProcedure) -> StreamProcedure {
+    let copy = p.clone()
+    copy.auth = .Public
+    copy
+}
+
+pub fn StreamProcedure.require_auth(p: StreamProcedure) -> StreamProcedure {
+    let copy = p.clone()
+    copy.auth = .Authenticated
+    copy
+}
+
+pub fn StreamProcedure.require_role(p: StreamProcedure, role: str) -> StreamProcedure {
+    let copy = p.clone()
+    copy.auth = .Role(role.clone())
+    copy
+}
+
+pub fn StreamProcedure.require_any_role(
+    p: StreamProcedure,
+    roles: Vec<str>,
+) -> StreamProcedure {
+    let copy = p.clone()
+    copy.auth = .AnyRole(roles.clone())
+    copy
+}
+
+pub fn StreamProcedure.require_all_roles(
+    p: StreamProcedure,
+    roles: Vec<str>,
+) -> StreamProcedure {
+    let copy = p.clone()
+    copy.auth = .AllRoles(roles.clone())
+    copy
+}
+
+pub fn StreamProcedure.with_cost(p: StreamProcedure, cost: u64) -> StreamProcedure {
+    let copy = p.clone()
+    copy.cost = cost
+    copy
+}
+
+pub fn StreamProcedure.version(p: StreamProcedure, version: u64) -> StreamProcedure {
+    let copy = p.clone()
+    copy.version = version
+    copy
+}
+
+pub fn StreamProcedure.deprecated(p: StreamProcedure) -> StreamProcedure {
+    let copy = p.clone()
+    copy.deprecated = true
+    copy
+}
+
+fn stream_handler_problem(proc: StreamProcedure) -> Option<str> {
+    let producers: u64 = (if proc.producer is .Some(_) { 1 } else { 0 })
+        + (if proc.producer_state is .Some(_) { 1 } else { 0 })
+    let authorizers: u64 = (if proc.authorizer is .Some(_) { 1 } else { 0 })
+        + (if proc.authorizer_state is .Some(_) { 1 } else { 0 })
+    let uploaders: u64 = (if proc.uploader is .Some(_) { 1 } else { 0 })
+        + (if proc.uploader_state is .Some(_) { 1 } else { 0 })
+    match proc.kind {
+        .Response => {
+            if producers == 1 && authorizers == 0 && uploaders == 0 {
+                .None
+            } else {
+                .Some("a streaming procedure needs exactly one producer")
+            }
+        }
+        .Subscription => {
+            if authorizers == 1 && producers == 0 && uploaders == 0 {
+                .None
+            } else {
+                .Some("a subscription procedure needs exactly one authorizer")
+            }
+        }
+        .Upload => {
+            if uploaders == 1 && producers == 0 && authorizers == 0 {
+                .None
+            } else {
+                .Some("an upload procedure needs exactly one uploader")
+            }
+        }
+    }
+}
+
+/// Register a streaming/subscription/upload procedure. Names share
+/// the unary name space (a name registers once, in one kind only)
+/// and follow the same validation as `Registry.register`.
+pub fn Registry.register_stream(
+    mut r: Registry,
+    proc: StreamProcedure,
+) -> Result<(), RpcError> {
+    if !valid_proc_name(proc.name) {
+        return .Err(err_bad_request("invalid procedure name"))
+    }
+    if proc.description.len() > 1024 {
+        return .Err(err_bad_request(
+            "invalid description for procedure ${proc.name}: at most 1024 bytes",
+        ))
+    }
+    if auth_problem(proc.auth) is .Some(problem) {
+        return .Err(err_bad_request("invalid auth for procedure ${proc.name}: ${problem}"))
+    }
+    if proc.cost == 0 || proc.cost > 1000 {
+        return .Err(err_bad_request(
+            "invalid cost for procedure ${proc.name}: must be 1..=1000",
+        ))
+    }
+    if proc.version == 0 || proc.version > 1000000 {
+        return .Err(err_bad_request(
+            "invalid version for procedure ${proc.name}: must be 1..=1000000",
+        ))
+    }
+    if schema_problem(proc.input) is .Some(problem) {
+        return .Err(err_bad_request(
+            "invalid input schema for procedure ${proc.name}: ${problem}",
+        ))
+    }
+    if schema_problem(proc.output) is .Some(problem) {
+        return .Err(err_bad_request(
+            "invalid output schema for procedure ${proc.name}: ${problem}",
+        ))
+    }
+    if value_exceeds(proc.state, 100000) || value_has_non_finite(proc.state) {
+        return .Err(err_bad_request(
+            "invalid captured state for procedure ${proc.name}: too large or non-finite",
+        ))
+    }
+    if stream_handler_problem(proc) is .Some(problem) {
+        return .Err(err_bad_request("invalid handler for procedure ${proc.name}: ${problem}"))
+    }
+    if r.procs.contains(proc.name) || r.stream_procs.contains(proc.name) {
+        return .Err(err_bad_request("procedure already registered: ${proc.name}"))
+    }
+    r.stream_procs.insert(proc.name.clone(), proc.clone())
+    r.stream_order.push(proc.name.clone())
+    r.cached_schema_hash = .None
+    .Ok(())
+}
+
+pub fn Registry.has_stream(r: Registry, name: str) -> bool {
+    r.stream_procs.contains(name)
+}
+
+pub fn Registry.stream_names(r: Registry) -> Vec<str> {
+    r.stream_order.clone()
+}
+
+pub fn Registry.stream_count(r: Registry) -> u64 {
+    r.stream_order.len()
+}
+
+/// Number of live sessions (streams + subscriptions + uploads).
+pub fn Registry.session_count(r: Registry) -> u64 {
+    r.sessions.len()
+}
+
+// ---------- sessions ----------
+
+struct Session {
+    id: str
+    proc_name: str
+    kind: StreamKind
+    owner: str
+    input: Value
+    created_ms: u64
+    deadline_ms: u64
+    ops: u64
+    // streaming response
+    seq: u64
+    chunks_sent: u64
+    bytes_sent: u64
+    credits: u64
+    // subscription queue
+    queue: Vec<Value>
+    queue_bytes: u64
+    // upload assembly
+    upload_data: Vec<u8>
+    upload_next_seq: u64
+    upload_chunk_fps: Vec<str>
+    declared_bytes: Option<u64>
+}
+
+pub struct SessionInfo {
+    pub id: str
+    pub procedure: str
+    pub kind: str
+    pub deadline_ms: u64
+    pub credits: u64
+    pub seq: u64
+}
+
+pub struct UploadAck {
+    pub received_bytes: u64
+    pub next_seq: u64
+    pub duplicate: bool
+}
+
+pub struct PublishReport {
+    pub delivered: u64
+    pub terminated: u64
+    pub subscribers: u64
+}
+
+fn session_closed_error() -> RpcError {
+    rpc_error("stream_closed", "the session is closed")
+}
+
+fn session_timeout_error() -> RpcError {
+    rpc_error("stream_timeout", "the session deadline has passed")
+}
+
+fn payload_too_large_error(message: str) -> RpcError {
+    rpc_error("payload_too_large", message)
+}
+
+/// Rate-limit, hooks, existence, and auth for opening a session, in
+/// the same order as unary dispatch. Returns the procedure or the
+/// denial. Also requires the deadline clock.
+fn Registry.authorize_session_open(
+    mut r: Registry,
+    name: str,
+    kind: StreamKind,
+    ctx: Ctx,
+) -> Result<StreamProcedure, RpcError> {
+    let found = r.stream_procs.get_cloned(name)
+    let usable = match found {
+        .Some(p) => match p.kind {
+            .Response => match kind { .Response => true, _ => false },
+            .Subscription => match kind { .Subscription => true, _ => false },
+            .Upload => match kind { .Upload => true, _ => false },
+        },
+        .None => false,
+    }
+    let cost = match found {
+        .Some(p) => if usable { p.cost } else { 1 },
+        .None => 1,
+    }
+    match ctx.now_ms {
+        .None => return .Err(masked_internal_error()),
+        .Some(now_ms) => {
+            if r.limits.rate_max_cost > 0 {
+                if r.consume_rate(ctx, name, cost, now_ms) is .Some(denied) {
+                    let err = denied.error ?? err_rate_limited(1)
+                    return .Err(err)
+                }
+            }
+        }
+    }
+    for hook in r.hooks {
+        match hook(name, ctx) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(sanitize_hook_error(e)),
+        }
+    }
+    if !usable {
+        if r.minimal_error_details {
+            if ctx.is_authenticated() {
+                return .Err(err_forbidden("caller lacks the required role"))
+            }
+            return .Err(err_unauthorized("procedure needs a signed-in caller"))
+        }
+        return .Err(err_not_found("no such procedure"))
+    }
+    let proc = found ?? stream_procedure_base(name, kind, s_any(), s_any())
+    if auth_denial(proc.auth, ctx) is .Some(denied) {
+        return .Err(denied)
+    }
+    .Ok(proc)
+}
+
+/// Input size/finiteness/schema validation for opening a session,
+/// with minimal-details masking like unary dispatch.
+fn Registry.validate_session_input(
+    r: Registry,
+    proc: StreamProcedure,
+    input: Value,
+) -> Result<Value, RpcError> {
+    if value_exceeds(input, r.limits.max_value_nodes) {
+        return .Err(err_bad_request("input exceeds the maximum size"))
+    }
+    if value_has_non_finite(input) {
+        return .Err(rpc_error_details(
+            "invalid_input",
+            "input failed validation",
+            if r.minimal_error_details {
+                ["$: input failed validation"]
+            } else {
+                ["$: non-finite floats are not valid here"]
+            },
+        ))
+    }
+    match validate_capped(proc.input, input, r.limits.max_details) {
+        .Ok(_) => .Ok(prune_to_schema(proc.input, input)),
+        .Err(problems) => {
+            let shown = Vec.new<str>()
+            if r.minimal_error_details {
+                shown.push("$: input failed validation")
+            } else {
+                shown = problems
+            }
+            .Err(rpc_error_details("invalid_input", "input failed validation", shown))
+        }
+    }
+}
+
+fn Registry.session_capacity_problem(r: Registry, ctx: Ctx) -> Option<RpcError> {
+    if r.sessions.len() >= r.stream_limits.max_sessions {
+        return .Some(rpc_error(
+            "too_many_sessions",
+            "too many live sessions; retry later",
+        ))
+    }
+    let owner = caller_identity(ctx)
+    let mine: u64 = 0
+    for id in r.sessions.keys_view() {
+        let session = r.sessions.get_cloned(id)
+        if session is .Some(s) && s.owner == owner {
+            mine = mine + 1
+        }
+    }
+    if mine >= r.stream_limits.max_sessions_per_caller {
+        return .Some(rpc_error(
+            "too_many_sessions",
+            "too many live sessions for this caller; retry later",
+        ))
+    }
+    .None
+}
+
+fn Registry.create_session(
+    mut r: Registry,
+    proc: StreamProcedure,
+    input: Value,
+    ctx: Ctx,
+    credits: u64,
+    declared_bytes: Option<u64>,
+) -> str {
+    r.session_seq = r.session_seq + 1
+    let now_ms = ctx.now_ms ?? 0
+    let owner = caller_identity(ctx)
+    let id = "s-${r.session_seq}-${fingerprint("${proc.name}|${owner}|${now_ms}|${r.session_seq}")}"
+    let session = Session {
+        id: id.clone(),
+        proc_name: proc.name.clone(),
+        kind: proc.kind.clone(),
+        owner: owner,
+        input: input.clone(),
+        created_ms: now_ms,
+        deadline_ms: now_ms + r.stream_limits.max_session_ms,
+        ops: 0,
+        seq: 0,
+        chunks_sent: 0,
+        bytes_sent: 0,
+        credits: credits,
+        queue: Vec.new<Value>(),
+        queue_bytes: 0,
+        upload_data: Vec.new<u8>(),
+        upload_next_seq: 0,
+        upload_chunk_fps: Vec.new<str>(),
+        declared_bytes: declared_bytes,
+    }
+    r.sessions.insert(id.clone(), session)
+    id
+}
+
+/// Load a session for an operation: existence, ownership, clock,
+/// deadline, operation cap, and auth re-check. Ownership failures
+/// leave the session untouched (a guessed id cannot kill or drain
+/// another caller's session); deadline, clock regression, operation
+/// cap, and revoked auth close it fail-closed. The returned session
+/// is a copy; callers store it back or remove it.
+fn Registry.load_session(
+    mut r: Registry,
+    id: str,
+    ctx: Ctx,
+) -> Result<Session, RpcError> {
+    let found = r.sessions.get_cloned(id)
+    if found is .None {
+        return .Err(session_closed_error())
+    }
+    let session = found ?? Session {
+        id: id.clone(),
+        proc_name: "",
+        kind: .Response,
+        owner: "",
+        input: .Null,
+        created_ms: 0,
+        deadline_ms: 0,
+        ops: 0,
+        seq: 0,
+        chunks_sent: 0,
+        bytes_sent: 0,
+        credits: 0,
+        queue: Vec.new<Value>(),
+        queue_bytes: 0,
+        upload_data: Vec.new<u8>(),
+        upload_next_seq: 0,
+        upload_chunk_fps: Vec.new<str>(),
+        declared_bytes: .None,
+    }
+    if session.owner != caller_identity(ctx) {
+        return .Err(err_forbidden("the session belongs to another caller"))
+    }
+    match ctx.now_ms {
+        .None => return .Err(masked_internal_error()),
+        .Some(now_ms) => {
+            if now_ms < session.created_ms || now_ms > session.deadline_ms {
+                let _gone = r.sessions.remove(id)
+                return .Err(session_timeout_error())
+            }
+        }
+    }
+    let proc = r.stream_procs.get_cloned(session.proc_name)
+    if proc is .Some(p) {
+        if auth_denial(p.auth, ctx) is .Some(denied) {
+            let _gone = r.sessions.remove(id)
+            return .Err(denied)
+        }
+    } else {
+        let _gone = r.sessions.remove(id)
+        return .Err(session_closed_error())
+    }
+    if session.ops >= r.stream_limits.max_session_ops {
+        let _gone = r.sessions.remove(id)
+        return .Err(rpc_error(
+            "stream_closed",
+            "the session operation limit has been reached",
+        ))
+    }
+    session.ops = session.ops + 1
+    .Ok(session)
+}
+
+fn Registry.store_session(mut r: Registry, session: Session) {
+    r.sessions.insert(session.id.clone(), session.clone())
+}
+
+fn Registry.close_session(mut r: Registry, id: str) {
+    let _gone = r.sessions.remove(id)
+}
+
+/// Inspect a live session the caller owns.
+pub fn Registry.session_info(
+    mut r: Registry,
+    id: str,
+    ctx: Ctx,
+) -> Result<SessionInfo, RpcError> {
+    match r.load_session(id, ctx) {
+        .Err(e) => .Err(e),
+        .Ok(session) => {
+            r.store_session(session)
+            .Ok(SessionInfo {
+                id: session.id.clone(),
+                procedure: session.proc_name.clone(),
+                kind: stream_kind_name(session.kind),
+                deadline_ms: session.deadline_ms,
+                credits: session.credits,
+                seq: session.seq,
+            })
+        }
+    }
+}
+
+/// Cancel any session the caller owns (stream, subscription, or
+/// upload). Cancelling twice, or another caller's session, fails
+/// without touching a live session.
+pub fn Registry.cancel_session(
+    mut r: Registry,
+    id: str,
+    ctx: Ctx,
+) -> Result<(), RpcError> {
+    match r.load_session(id, ctx) {
+        .Err(e) => .Err(e),
+        .Ok(session) => {
+            r.close_session(session.id)
+            .Ok(())
+        }
+    }
+}
+
+// ---------- streaming response ----------
+
+/// Open a streaming response with the default credit window (16,
+/// or the chunk cap when smaller).
+pub fn Registry.open_stream(
+    mut r: Registry,
+    name: str,
+    input: Value,
+    ctx: Ctx,
+) -> Result<str, RpcError> {
+    let credits = if r.stream_limits.max_stream_chunks < 16 {
+        r.stream_limits.max_stream_chunks
+    } else {
+        16
+    }
+    r.open_stream_with_credits(name, input, ctx, credits)
+}
+
+/// Open a streaming response with an explicit initial credit
+/// window (1..=max_stream_chunks). The producer is not called at
+/// open time; pull with `stream_next`.
+pub fn Registry.open_stream_with_credits(
+    mut r: Registry,
+    name: str,
+    input: Value,
+    ctx: Ctx,
+    credits: u64,
+) -> Result<str, RpcError> {
+    let proc = match r.authorize_session_open(name, .Response, ctx) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    if credits == 0 || credits > r.stream_limits.max_stream_chunks {
+        return .Err(err_bad_request(
+            "credits must be 1..=max_stream_chunks",
+        ))
+    }
+    let clean_input = match r.validate_session_input(proc, input) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if r.session_capacity_problem(ctx) is .Some(problem) {
+        return .Err(problem)
+    }
+    .Ok(r.create_session(proc, clean_input, ctx, credits, .None))
+}
+
+/// Grant more credits to a streaming session; returns the new
+/// balance, saturated at the chunk cap. Granting zero is an error.
+pub fn Registry.stream_grant(
+    mut r: Registry,
+    id: str,
+    ctx: Ctx,
+    credits: u64,
+) -> Result<u64, RpcError> {
+    if credits == 0 {
+        return .Err(err_bad_request("credits must be positive"))
+    }
+    let session = match r.load_session(id, ctx) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    match session.kind {
+        .Response => {}
+        _ => {
+            r.store_session(session)
+            return .Err(err_bad_request("the session is not a streaming response"))
+        }
+    }
+    let cap = r.stream_limits.max_stream_chunks
+    let room = if session.credits >= cap { 0 } else { cap - session.credits }
+    session.credits = session.credits + (if credits > room { room } else { credits })
+    let balance = session.credits
+    r.store_session(session)
+    .Ok(balance)
+}
+
+/// Pull the next frame of a streaming response. Without a credit
+/// this answers `Backpressure` and the producer is not called. A
+/// chunk that fails its schema, exceeds the chunk/total caps, or a
+/// producer error closes the session fail-closed; `End` closes it
+/// cleanly. `Pending` leaves sequence and credits untouched.
+pub fn Registry.stream_next(
+    mut r: Registry,
+    id: str,
+    ctx: Ctx,
+) -> Result<StreamFrame, RpcError> {
+    let session = match r.load_session(id, ctx) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    match session.kind {
+        .Response => {}
+        _ => {
+            r.store_session(session)
+            return .Err(err_bad_request("the session is not a streaming response"))
+        }
+    }
+    if session.credits == 0 {
+        let seq = session.seq
+        r.store_session(session)
+        return .Ok(StreamFrame.Backpressure { seq: seq, credits: 0 })
+    }
+    let proc = match r.stream_procs.get_cloned(session.proc_name) {
+        .Some(p) => p,
+        .None => {
+            r.close_session(id)
+            return .Err(session_closed_error())
+        }
+    }
+    let step = match proc.producer_state {
+        .Some(producer) => producer(
+            session.input.clone(), ctx.clone(), proc.state.clone(), session.seq,
+        ),
+        .None => match proc.producer {
+            .Some(producer) => producer(session.input.clone(), ctx.clone(), session.seq),
+            .None => {
+                r.close_session(id)
+                return .Err(masked_internal_error())
+            }
+        },
+    }
+    match step {
+        .Err(e) => {
+            r.close_session(id)
+            .Err(sanitize_handler_error(e))
+        }
+        .Ok(.Pending) => {
+            let seq = session.seq
+            r.store_session(session)
+            .Ok(StreamFrame.Pending { seq: seq })
+        }
+        .Ok(.End) => {
+            let frame = StreamFrame.End {
+                chunks: session.chunks_sent,
+                bytes: session.bytes_sent,
+            }
+            r.close_session(id)
+            .Ok(frame)
+        }
+        .Ok(.Chunk(value)) => {
+            if session.chunks_sent >= r.stream_limits.max_stream_chunks {
+                r.close_session(id)
+                return .Err(payload_too_large_error(
+                    "the stream exceeded the maximum chunk count",
+                ))
+            }
+            if value_exceeds(value, r.limits.max_value_nodes)
+                || value_has_non_finite(value)
+            {
+                r.close_session(id)
+                return .Err(masked_internal_error())
+            }
+            match validate_capped(proc.output, value, r.limits.max_details) {
+                .Err(_) => {
+                    r.close_session(id)
+                    .Err(masked_internal_error())
+                }
+                .Ok(_) => {
+                    let clean = prune_to_schema(proc.output, value)
+                    let encoded = encode(clean).len()
+                    if encoded > r.stream_limits.max_chunk_bytes {
+                        r.close_session(id)
+                        return .Err(payload_too_large_error(
+                            "a stream chunk exceeded the maximum chunk size",
+                        ))
+                    }
+                    if session.bytes_sent + encoded > r.stream_limits.max_stream_bytes {
+                        r.close_session(id)
+                        return .Err(payload_too_large_error(
+                            "the stream exceeded the maximum total size",
+                        ))
+                    }
+                    let seq = session.seq
+                    session.seq = session.seq + 1
+                    session.chunks_sent = session.chunks_sent + 1
+                    session.bytes_sent = session.bytes_sent + encoded
+                    session.credits = session.credits - 1
+                    r.store_session(session)
+                    .Ok(StreamFrame.Chunk { seq: seq, data: clean })
+                }
+            }
+        }
+    }
+}
+
+/// Cancel a streaming response. See `cancel_session`.
+pub fn Registry.stream_cancel(
+    mut r: Registry,
+    id: str,
+    ctx: Ctx,
+) -> Result<(), RpcError> {
+    r.cancel_session(id, ctx)
+}
+
+// ---------- subscription ----------
+
+/// Subscribe to a subscription procedure. The authorizer runs after
+/// auth and input validation; its denial creates no session.
+pub fn Registry.subscribe(
+    mut r: Registry,
+    name: str,
+    input: Value,
+    ctx: Ctx,
+) -> Result<str, RpcError> {
+    let proc = match r.authorize_session_open(name, .Subscription, ctx) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let clean_input = match r.validate_session_input(proc, input) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if r.session_capacity_problem(ctx) is .Some(problem) {
+        return .Err(problem)
+    }
+    let authorized = match proc.authorizer_state {
+        .Some(authorizer) => authorizer(clean_input.clone(), ctx.clone(), proc.state.clone()),
+        .None => match proc.authorizer {
+            .Some(authorizer) => authorizer(clean_input.clone(), ctx.clone()),
+            .None => return .Err(masked_internal_error()),
+        },
+    }
+    match authorized {
+        // Like an auth hook, an authorizer may deny as
+        // unauthorized/forbidden; anything else is normalized.
+        .Err(e) => .Err(sanitize_hook_error(e)),
+        .Ok(_) => .Ok(r.create_session(proc, clean_input, ctx, 0, .None)),
+    }
+}
+
+/// Publish one event to every live subscriber of `name`. Host-side
+/// only: publishing is trusted server code, never a wire operation,
+/// so there is no caller auth or rate charge -- but the event is
+/// still schema-validated, pruned, and size-capped before it can
+/// enter any queue. A subscriber whose queue cannot hold the event
+/// (event-count or byte cap), or whose deadline has passed at
+/// `now_ms`, is terminated and counted in the report instead of
+/// buffering without bound.
+pub fn Registry.publish(
+    mut r: Registry,
+    name: str,
+    event: Value,
+    now_ms: u64,
+) -> Result<PublishReport, RpcError> {
+    let proc = match r.stream_procs.get_cloned(name) {
+        .Some(p) => p,
+        .None => return .Err(err_not_found("no such procedure")),
+    }
+    match proc.kind {
+        .Subscription => {}
+        _ => return .Err(err_bad_request("the procedure is not a subscription")),
+    }
+    if value_exceeds(event, r.limits.max_value_nodes) || value_has_non_finite(event) {
+        return .Err(err_bad_request("event exceeds the maximum size"))
+    }
+    match validate_capped(proc.output, event, r.limits.max_details) {
+        .Err(_) => return .Err(err_bad_request("event failed validation")),
+        .Ok(_) => {}
+    }
+    let clean = prune_to_schema(proc.output, event)
+    let encoded = encode(clean).len()
+    if encoded > r.stream_limits.max_chunk_bytes {
+        return .Err(payload_too_large_error(
+            "an event exceeded the maximum chunk size",
+        ))
+    }
+    let delivered: u64 = 0
+    let terminated: u64 = 0
+    let subscribers: u64 = 0
+    let ids = r.sessions.keys_view().to_vec()
+    for id in ids {
+        let found = r.sessions.get_cloned(id)
+        if found is .Some(session) && session.proc_name == name {
+            match session.kind {
+                .Subscription => {
+                    subscribers = subscribers + 1
+                    if now_ms < session.created_ms || now_ms > session.deadline_ms {
+                        r.close_session(id)
+                        terminated = terminated + 1
+                    } else if session.queue.len() >= r.stream_limits.max_queue_events
+                        || session.queue_bytes + encoded
+                            > r.stream_limits.max_queue_bytes
+                    {
+                        // Slow consumer: terminate fail-closed rather
+                        // than drop silently (the subscriber would
+                        // read a gap as truth) or buffer forever.
+                        r.close_session(id)
+                        terminated = terminated + 1
+                    } else {
+                        session.queue.push(clean.clone())
+                        session.queue_bytes = session.queue_bytes + encoded
+                        r.store_session(session)
+                        delivered = delivered + 1
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    .Ok(PublishReport {
+        delivered: delivered,
+        terminated: terminated,
+        subscribers: subscribers,
+    })
+}
+
+/// Drain up to `max_events` queued events (1..=max_queue_events).
+/// An empty answer means no event is pending yet; the host paces
+/// re-polling. Polling a terminated (slow-consumer/deadline)
+/// subscription answers `stream_closed`/`stream_timeout`.
+pub fn Registry.subscription_poll(
+    mut r: Registry,
+    id: str,
+    ctx: Ctx,
+    max_events: u64,
+) -> Result<Vec<Value>, RpcError> {
+    if max_events == 0 || max_events > r.stream_limits.max_queue_events {
+        return .Err(err_bad_request("max_events must be 1..=max_queue_events"))
+    }
+    let session = match r.load_session(id, ctx) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    match session.kind {
+        .Subscription => {}
+        _ => {
+            r.store_session(session)
+            return .Err(err_bad_request("the session is not a subscription"))
+        }
+    }
+    let take = if session.queue.len() < max_events {
+        session.queue.len()
+    } else {
+        max_events
+    }
+    let out = Vec.new<Value>()
+    let drained_bytes: u64 = 0
+    for i in 0..take {
+        out.push(session.queue[i].clone())
+        drained_bytes = drained_bytes + encode(session.queue[i]).len()
+    }
+    session.queue = session.queue.slice(take, session.queue.len())
+    session.queue_bytes = if session.queue_bytes >= drained_bytes {
+        session.queue_bytes - drained_bytes
+    } else {
+        0
+    }
+    r.store_session(session)
+    .Ok(out)
+}
+
+/// Unsubscribe. See `cancel_session`.
+pub fn Registry.unsubscribe(
+    mut r: Registry,
+    id: str,
+    ctx: Ctx,
+) -> Result<(), RpcError> {
+    r.cancel_session(id, ctx)
+}
+
+// ---------- base64 (strict, canonical) ----------
+
+fn base64_value(b: u8) -> Option<u64> {
+    if b >= 65 && b <= 90 {
+        .Some((b - 65).to_u64())
+    } else if b >= 97 && b <= 122 {
+        .Some((b - 97 + 26).to_u64())
+    } else if b >= 48 && b <= 57 {
+        .Some((b - 48 + 52).to_u64())
+    } else if b == 43 {
+        .Some(62)
+    } else if b == 47 {
+        .Some(63)
+    } else {
+        .None
+    }
+}
+
+fn base64_digit(v: u64) -> str {
+    let code = if v < 26 {
+        65 + v
+    } else if v < 52 {
+        97 + v - 26
+    } else if v < 62 {
+        48 + v - 52
+    } else if v == 62 {
+        43
+    } else {
+        47
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(code.to_u8())
+    out.to_str() ?? "A"
+}
+
+/// Encode bytes as canonical base64 (with padding).
+pub fn base64_encode(data: Vec<u8>) -> str {
+    let out = ""
+    let i: u64 = 0
+    loop {
+        if i >= data.len() {
+            break
+        }
+        let a = data[i].to_u64()
+        let has_b = i + 1 < data.len()
+        let has_c = i + 2 < data.len()
+        let b = if has_b { data[i + 1].to_u64() } else { 0 }
+        let c = if has_c { data[i + 2].to_u64() } else { 0 }
+        out.push(base64_digit(a / 4))
+        out.push(base64_digit((a % 4) * 16 + b / 16))
+        if has_b {
+            out.push(base64_digit((b % 16) * 4 + c / 64))
+        } else {
+            out.push("=")
+        }
+        if has_c {
+            out.push(base64_digit(c % 64))
+        } else {
+            out.push("=")
+        }
+        i = i + 3
+    }
+    out
+}
+
+/// Decode canonical base64, fail-closed: the encoded length is
+/// checked against `max_bytes` before any decoding, whitespace and
+/// URL-safe alphabets are rejected, padding may only close the
+/// final group, and non-canonical trailing bits (two spellings of
+/// the same bytes) are rejected so a chunk has exactly one wire
+/// form. Empty input decodes to empty bytes; upload framing rejects
+/// empty chunks separately.
+pub fn base64_decode_strict(text: str, max_bytes: u64) -> Result<Vec<u8>, RpcError> {
+    if max_bytes > 268435456 {
+        return .Err(payload_too_large_error(
+            "the maximum chunk size must be at most 256 MiB",
+        ))
+    }
+    let max_encoded = ((max_bytes + 2) / 3) * 4
+    if text.len() > max_encoded {
+        return .Err(payload_too_large_error(
+            "the encoded chunk exceeded the maximum chunk size",
+        ))
+    }
+    if text.len() % 4 != 0 {
+        return .Err(err_bad_request("invalid base64 length"))
+    }
+    let out = Vec.new<u8>()
+    let groups = text.len() / 4
+    for g in 0..groups {
+        let base = g * 4
+        let last = g + 1 == groups
+        let c0 = text.byte(base)
+        let c1 = text.byte(base + 1)
+        let c2 = text.byte(base + 2)
+        let c3 = text.byte(base + 3)
+        let pad: u64 = if c3 == 61 && c2 == 61 {
+            2
+        } else if c3 == 61 {
+            1
+        } else {
+            0
+        }
+        if pad > 0 && !last {
+            return .Err(err_bad_request("base64 padding before the final group"))
+        }
+        if c0 == 61 || c1 == 61 || (pad == 1 && c2 == 61) {
+            return .Err(err_bad_request("misplaced base64 padding"))
+        }
+        let v0 = match base64_value(c0) {
+            .Some(v) => v,
+            .None => return .Err(err_bad_request("invalid base64 character")),
+        }
+        let v1 = match base64_value(c1) {
+            .Some(v) => v,
+            .None => return .Err(err_bad_request("invalid base64 character")),
+        }
+        let v2 = if pad == 2 {
+            0
+        } else {
+            match base64_value(c2) {
+                .Some(v) => v,
+                .None => return .Err(err_bad_request("invalid base64 character")),
+            }
+        }
+        let v3 = if pad >= 1 {
+            0
+        } else {
+            match base64_value(c3) {
+                .Some(v) => v,
+                .None => return .Err(err_bad_request("invalid base64 character")),
+            }
+        }
+        // Canonical trailing bits: the unused low bits of the final
+        // digit must be zero, else the same bytes have two spellings.
+        if pad == 2 && v1 % 16 != 0 {
+            return .Err(err_bad_request("non-canonical base64 trailing bits"))
+        }
+        if pad == 1 && v2 % 4 != 0 {
+            return .Err(err_bad_request("non-canonical base64 trailing bits"))
+        }
+        out.push((v0 * 4 + v1 / 16).to_u8())
+        if pad < 2 {
+            out.push(((v1 % 16) * 16 + v2 / 4).to_u8())
+        }
+        if pad < 1 {
+            out.push(((v2 % 4) * 64 + v3).to_u8())
+        }
+    }
+    if out.len() > max_bytes {
+        return .Err(payload_too_large_error(
+            "the chunk exceeded the maximum chunk size",
+        ))
+    }
+    .Ok(out)
+}
+
+// ---------- upload ----------
+
+/// Open a chunked upload. `declared_bytes`, when given, is enforced
+/// exactly: chunks past it close the session, and finishing short
+/// of it is `upload_incomplete`. A declaration past the upload cap
+/// is rejected before any session exists.
+pub fn Registry.open_upload(
+    mut r: Registry,
+    name: str,
+    meta: Value,
+    declared_bytes: Option<u64>,
+    ctx: Ctx,
+) -> Result<str, RpcError> {
+    let proc = match r.authorize_session_open(name, .Upload, ctx) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let clean_meta = match r.validate_session_input(proc, meta) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if declared_bytes is .Some(declared)
+        && declared > r.stream_limits.max_upload_bytes
+    {
+        return .Err(payload_too_large_error(
+            "the declared upload size exceeded the maximum upload size",
+        ))
+    }
+    if r.session_capacity_problem(ctx) is .Some(problem) {
+        return .Err(problem)
+    }
+    .Ok(r.create_session(proc, clean_meta, ctx, 0, declared_bytes))
+}
+
+/// Feed one upload chunk: canonical base64 of at most
+/// `max_chunk_bytes` decoded bytes, in sequence. An identical
+/// duplicate of an earlier chunk is acknowledged without appending
+/// (safe retry); a conflicting duplicate, corrupt or empty framing,
+/// or a chunk that crosses the total/declared cap closes the
+/// session and the uploader never runs. A sequence gap is rejected
+/// with the session intact so the missing chunk can still arrive.
+pub fn Registry.upload_chunk(
+    mut r: Registry,
+    id: str,
+    seq: u64,
+    data_b64: str,
+    ctx: Ctx,
+) -> Result<UploadAck, RpcError> {
+    let session = match r.load_session(id, ctx) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    match session.kind {
+        .Upload => {}
+        _ => {
+            r.store_session(session)
+            return .Err(err_bad_request("the session is not an upload"))
+        }
+    }
+    if seq < session.upload_next_seq {
+        let known = session.upload_chunk_fps[seq].clone()
+        if known == fingerprint(data_b64) {
+            let ack = UploadAck {
+                received_bytes: session.upload_data.len(),
+                next_seq: session.upload_next_seq,
+                duplicate: true,
+            }
+            r.store_session(session)
+            return .Ok(ack)
+        }
+        r.close_session(id)
+        return .Err(rpc_error(
+            "upload_conflict",
+            "a chunk sequence was reused with different data",
+        ))
+    }
+    if seq > session.upload_next_seq {
+        r.store_session(session)
+        return .Err(err_bad_request("upload chunk sequence gap"))
+    }
+    if session.upload_next_seq >= r.stream_limits.max_upload_chunks {
+        r.close_session(id)
+        return .Err(payload_too_large_error(
+            "the upload exceeded the maximum chunk count",
+        ))
+    }
+    let decoded = match base64_decode_strict(data_b64, r.stream_limits.max_chunk_bytes) {
+        .Ok(bytes) => bytes,
+        .Err(e) => {
+            r.close_session(id)
+            return .Err(e)
+        }
+    }
+    if decoded.len() == 0 {
+        r.close_session(id)
+        return .Err(err_bad_request("empty upload chunk"))
+    }
+    let total = session.upload_data.len() + decoded.len()
+    if total > r.stream_limits.max_upload_bytes {
+        r.close_session(id)
+        return .Err(payload_too_large_error(
+            "the upload exceeded the maximum upload size",
+        ))
+    }
+    if session.declared_bytes is .Some(declared) && total > declared {
+        r.close_session(id)
+        return .Err(payload_too_large_error(
+            "the upload exceeded its declared size",
+        ))
+    }
+    for byte in decoded {
+        session.upload_data.push(byte)
+    }
+    session.upload_chunk_fps.push(fingerprint(data_b64))
+    session.upload_next_seq = session.upload_next_seq + 1
+    let ack = UploadAck {
+        received_bytes: session.upload_data.len(),
+        next_seq: session.upload_next_seq,
+        duplicate: false,
+    }
+    r.store_session(session)
+    .Ok(ack)
+}
+
+/// Finish an upload: the session is consumed either way, so a
+/// finish cannot be replayed. The uploader runs only when the
+/// declared size (if any) matches exactly; its result is validated
+/// and pruned like a unary output.
+pub fn Registry.finish_upload(
+    mut r: Registry,
+    id: str,
+    ctx: Ctx,
+) -> Result<Value, RpcError> {
+    let session = match r.load_session(id, ctx) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    match session.kind {
+        .Upload => {}
+        _ => {
+            r.store_session(session)
+            return .Err(err_bad_request("the session is not an upload"))
+        }
+    }
+    r.close_session(id)
+    if session.declared_bytes is .Some(declared)
+        && session.upload_data.len() != declared
+    {
+        return .Err(rpc_error(
+            "upload_incomplete",
+            "the upload finished short of its declared size",
+        ))
+    }
+    let proc = match r.stream_procs.get_cloned(session.proc_name) {
+        .Some(p) => p,
+        .None => return .Err(session_closed_error()),
+    }
+    let result = match proc.uploader_state {
+        .Some(uploader) => uploader(
+            session.input.clone(), ctx.clone(), proc.state.clone(),
+            session.upload_data.clone(),
+        ),
+        .None => match proc.uploader {
+            .Some(uploader) => uploader(
+                session.input.clone(), ctx.clone(), session.upload_data.clone(),
+            ),
+            .None => return .Err(masked_internal_error()),
+        },
+    }
+    match result {
+        .Err(e) => .Err(sanitize_handler_error(e)),
+        .Ok(value) => {
+            if value_exceeds(value, r.limits.max_value_nodes)
+                || value_has_non_finite(value)
+            {
+                return .Err(masked_internal_error())
+            }
+            match validate_capped(proc.output, value, r.limits.max_details) {
+                .Err(_) => .Err(masked_internal_error()),
+                .Ok(_) => .Ok(prune_to_schema(proc.output, value)),
+            }
+        }
+    }
+}
+
+/// Abort an upload; the uploader never runs. See `cancel_session`.
+pub fn Registry.abort_upload(
+    mut r: Registry,
+    id: str,
+    ctx: Ctx,
+) -> Result<(), RpcError> {
+    r.cancel_session(id, ctx)
+}
+
+// ---------- framing codec ----------
+//
+// One JSON object per frame (NDJSON-friendly): the host writes each
+// frame as one line and reads one line per frame. Parsing is
+// strict -- exact field sets per type, duplicate keys rejected by
+// the JSON decoder, `v` must be 1, sequences are bounded
+// non-negative integers, ids match the session-id alphabet, and
+// the frame text is size-checked before decoding -- so a frame
+// cannot be read two ways by two parsers or smuggle extra fields
+// past a strict peer.
+
+pub struct ParsedStreamFrame {
+    pub id: str
+    pub frame: StreamFrame
+}
+
+pub struct ParsedUploadChunk {
+    pub id: str
+    pub seq: u64
+    pub data_b64: str
+}
+
+fn valid_session_id(id: str) -> bool {
+    if id.len() == 0 || id.len() > 128 {
+        return false
+    }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46 || b == 58
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn frame_u64(value: Value) -> Option<u64> {
+    match value.as_int() {
+        .Some(n) => {
+            if n < 0 || n > 1000000000 {
+                .None
+            } else {
+                .Some(n.to_u64())
+            }
+        }
+        .None => .None,
+    }
+}
+
+fn frame_fields_exact(value: Value, allowed: Vec<str>) -> bool {
+    match value.as_object() {
+        .None => false,
+        .Some(fields) => {
+            if fields.len() != allowed.len() {
+                return false
+            }
+            for key in fields.keys_view() {
+                if !allowed.contains(key) {
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
+
+fn frame_head(value: Value) -> Option<str> {
+    let version = value.get("v") ?? .Null
+    match version.as_int() {
+        .Some(1) => {}
+        _ => return .None,
+    }
+    let id = (value.get("stream") ?? .Null).as_text() ?? ""
+    if !valid_session_id(id) {
+        return .None
+    }
+    .Some(id)
+}
+
+/// Encode one streaming frame as a single JSON object.
+pub fn stream_frame_json(id: str, frame: StreamFrame) -> str {
+    let out = v_obj()
+    out.set("v", v_int(1))
+    out.set("stream", v_text(id))
+    match frame {
+        .Chunk { seq, data } => {
+            out.set("type", v_text("chunk"))
+            out.set("seq", v_int(seq.to_i64()))
+            out.set("data", data)
+        }
+        .Pending { seq } => {
+            out.set("type", v_text("pending"))
+            out.set("seq", v_int(seq.to_i64()))
+        }
+        .Backpressure { seq, credits } => {
+            out.set("type", v_text("backpressure"))
+            out.set("seq", v_int(seq.to_i64()))
+            out.set("credits", v_int(credits.to_i64()))
+        }
+        .End { chunks, bytes } => {
+            out.set("type", v_text("end"))
+            out.set("chunks", v_int(chunks.to_i64()))
+            out.set("bytes", v_int(bytes.to_i64()))
+        }
+        .Grant { credits } => {
+            out.set("type", v_text("grant"))
+            out.set("credits", v_int(credits.to_i64()))
+        }
+        .Cancel => {
+            out.set("type", v_text("cancel"))
+        }
+        .Error { code, message } => {
+            out.set("type", v_text("error"))
+            out.set("code", v_text(code))
+            out.set("message", v_text(message))
+        }
+    }
+    encode(out)
+}
+
+/// Parse one streaming frame strictly. `max_bytes` bounds the frame
+/// text and is checked before decoding.
+pub fn parse_stream_frame(
+    text: str,
+    max_bytes: u64,
+) -> Result<ParsedStreamFrame, RpcError> {
+    if text.len() > max_bytes {
+        return .Err(payload_too_large_error("the frame exceeded the maximum size"))
+    }
+    let value = match decode(text) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(err_bad_request("malformed frame")),
+    }
+    let id = match frame_head(value) {
+        .Some(id) => id,
+        .None => return .Err(err_bad_request("malformed frame head")),
+    }
+    let kind = (value.get("type") ?? .Null).as_text() ?? ""
+    let frame = match kind {
+        "chunk" => {
+            if !frame_fields_exact(value, ["v", "stream", "type", "seq", "data"]) {
+                return .Err(err_bad_request("malformed chunk frame"))
+            }
+            let seq = match frame_u64(value.get("seq") ?? .Null) {
+                .Some(n) => n,
+                .None => return .Err(err_bad_request("malformed chunk frame")),
+            }
+            StreamFrame.Chunk { seq: seq, data: value.get("data") ?? .Null }
+        }
+        "pending" => {
+            if !frame_fields_exact(value, ["v", "stream", "type", "seq"]) {
+                return .Err(err_bad_request("malformed pending frame"))
+            }
+            let seq = match frame_u64(value.get("seq") ?? .Null) {
+                .Some(n) => n,
+                .None => return .Err(err_bad_request("malformed pending frame")),
+            }
+            StreamFrame.Pending { seq: seq }
+        }
+        "backpressure" => {
+            if !frame_fields_exact(value, ["v", "stream", "type", "seq", "credits"]) {
+                return .Err(err_bad_request("malformed backpressure frame"))
+            }
+            let seq = match frame_u64(value.get("seq") ?? .Null) {
+                .Some(n) => n,
+                .None => return .Err(err_bad_request("malformed backpressure frame")),
+            }
+            let credits = match frame_u64(value.get("credits") ?? .Null) {
+                .Some(n) => n,
+                .None => return .Err(err_bad_request("malformed backpressure frame")),
+            }
+            StreamFrame.Backpressure { seq: seq, credits: credits }
+        }
+        "end" => {
+            if !frame_fields_exact(value, ["v", "stream", "type", "chunks", "bytes"]) {
+                return .Err(err_bad_request("malformed end frame"))
+            }
+            let chunks = match frame_u64(value.get("chunks") ?? .Null) {
+                .Some(n) => n,
+                .None => return .Err(err_bad_request("malformed end frame")),
+            }
+            let bytes = match frame_u64(value.get("bytes") ?? .Null) {
+                .Some(n) => n,
+                .None => return .Err(err_bad_request("malformed end frame")),
+            }
+            StreamFrame.End { chunks: chunks, bytes: bytes }
+        }
+        "grant" => {
+            if !frame_fields_exact(value, ["v", "stream", "type", "credits"]) {
+                return .Err(err_bad_request("malformed grant frame"))
+            }
+            let credits = match frame_u64(value.get("credits") ?? .Null) {
+                .Some(n) => n,
+                .None => return .Err(err_bad_request("malformed grant frame")),
+            }
+            if credits == 0 {
+                return .Err(err_bad_request("malformed grant frame"))
+            }
+            StreamFrame.Grant { credits: credits }
+        }
+        "cancel" => {
+            if !frame_fields_exact(value, ["v", "stream", "type"]) {
+                return .Err(err_bad_request("malformed cancel frame"))
+            }
+            StreamFrame.Cancel
+        }
+        "error" => {
+            if !frame_fields_exact(value, ["v", "stream", "type", "code", "message"]) {
+                return .Err(err_bad_request("malformed error frame"))
+            }
+            let code = (value.get("code") ?? .Null).as_text() ?? ""
+            let message = (value.get("message") ?? .Null).as_text() ?? ""
+            if !valid_error_code(code) || message.len() > 512 {
+                return .Err(err_bad_request("malformed error frame"))
+            }
+            StreamFrame.Error { code: code, message: message }
+        }
+        _ => return .Err(err_bad_request("unknown frame type")),
+    }
+    .Ok(ParsedStreamFrame { id: id, frame: frame })
+}
+
+/// Encode one upload-chunk frame as a single JSON object.
+pub fn upload_chunk_frame_json(id: str, seq: u64, data_b64: str) -> str {
+    let out = v_obj()
+    out.set("v", v_int(1))
+    out.set("stream", v_text(id))
+    out.set("type", v_text("upload_chunk"))
+    out.set("seq", v_int(seq.to_i64()))
+    out.set("data_b64", v_text(data_b64))
+    encode(out)
+}
+
+/// Parse one upload-chunk frame strictly. The base64 payload itself
+/// is validated by `upload_chunk` / `base64_decode_strict`; here it
+/// is only shape- and size-checked.
+pub fn parse_upload_chunk_frame(
+    text: str,
+    max_bytes: u64,
+) -> Result<ParsedUploadChunk, RpcError> {
+    if text.len() > max_bytes {
+        return .Err(payload_too_large_error("the frame exceeded the maximum size"))
+    }
+    let value = match decode(text) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(err_bad_request("malformed frame")),
+    }
+    let id = match frame_head(value) {
+        .Some(id) => id,
+        .None => return .Err(err_bad_request("malformed frame head")),
+    }
+    let kind = (value.get("type") ?? .Null).as_text() ?? ""
+    if kind != "upload_chunk"
+        || !frame_fields_exact(value, ["v", "stream", "type", "seq", "data_b64"])
+    {
+        return .Err(err_bad_request("malformed upload chunk frame"))
+    }
+    let seq = match frame_u64(value.get("seq") ?? .Null) {
+        .Some(n) => n,
+        .None => return .Err(err_bad_request("malformed upload chunk frame")),
+    }
+    let data_b64 = match (value.get("data_b64") ?? .Null).as_text() {
+        .Some(s) => s,
+        .None => return .Err(err_bad_request("malformed upload chunk frame")),
+    }
+    .Ok(ParsedUploadChunk { id: id, seq: seq, data_b64: data_b64 })
+}

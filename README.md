@@ -20,7 +20,7 @@ size, error-detail count, and call rate are bounded out of the box
 
 ## Install
 
-No release tag exists yet for this package (local development version 0.2.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project, vendor it, and declare it as a path dependency in `package.blood`:
+No release tag exists yet for this package (local development version 0.2.1), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project, vendor it, and declare it as a path dependency in `package.blood`:
 
 ```blood
 Package {
@@ -39,7 +39,7 @@ toolchain):
 ```blood
 Workspace {
     members: ["my_app", "bloodstack-rpc"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
 }
 ```
 
@@ -104,8 +104,10 @@ request, a denied call, and the generated stubs printed.
 
 A handler is a plain function
 `fn(Value, Ctx) -> Result<Value, RpcError>`. Blood stored function
-values cannot capture, so shared state belongs in application globals
-or is rebuilt per call; per-request data travels in `Ctx`.
+values cannot capture, so capture is explicit: `procedure_with_state`
+binds a `Value` the dispatcher clones into every call (see
+[Streaming, subscriptions, and uploads](#streaming-subscriptions-and-uploads));
+per-request data travels in `Ctx`.
 
 Registration is explicit and checked: names start with a letter or
 `_`, use letters, digits, `_`, `-`, and `.` (no empty segment, at
@@ -515,6 +517,97 @@ envelopes instead of losing them to an HTTP exception.
 Procedure names become snake_case methods (Python keywords gain
 a trailing `_`), each taking an optional `idempotency_key=`.
 
+## Streaming, subscriptions, and uploads
+
+Beyond one request → one envelope, the same registry carries three
+long-lived procedure kinds, sharing the unary name space (a name
+registers once, in one kind only), auth defaults, rate limiter,
+auth hooks, schemas, minimal-error masking, `describe`, and the
+schema hash. Opening any session requires `ctx.with_now_ms(...)`
+(the session deadline clock) and fails closed without one. Sessions
+are owned by the caller identity that opened them: only that caller
+may pull, poll, feed, finish, or cancel, auth is re-checked on
+every operation (a revoked role closes the session), and every
+session is bounded by `StreamLimits` (`Registry.set_stream_limits`):
+chunk bytes (64 KiB), stream chunks (1024) and total bytes (4 MiB),
+upload bytes (16 MiB) and chunks (4096), live sessions (256 total,
+32 per caller), subscriber queue (128 events / 1 MiB), session
+lifetime (5 minutes), and operations per session (100,000). The
+host owns the socket and moves frames between its transport and
+these calls; `stream_frame_json` / `parse_stream_frame` and
+`upload_chunk_frame_json` / `parse_upload_chunk_frame` provide a
+strict one-JSON-object-per-frame (NDJSON-friendly) framing —
+exact field sets, duplicate keys rejected, bounded sequences,
+size checked before decoding.
+
+**Streaming response** is pull-based, which is the backpressure
+contract: a producer `fn(Value, Ctx, u64) -> Result<StreamStep, RpcError>`
+answers `StreamStep.Chunk(value)`, `.Pending`, or `.End` for chunk
+`seq`, and is never called without a credit.
+
+```blood
+let _ = r.register_stream(stream_procedure(
+    "jobs.watch", s_object([]), s_object([field("n", s_int())]), producer,
+).public())
+let id = r.open_stream("jobs.watch", v_obj(), ctx)   // 16 credits
+r.stream_next(id, ctx)   // Chunk / Pending / Backpressure / End
+r.stream_grant(id, ctx, 16)
+r.stream_cancel(id, ctx)
+```
+
+Each chunk is schema-validated and pruned before delivery; a chunk
+that fails its schema, crosses the chunk/total caps, or a producer
+error closes the session fail-closed, so an endless producer hits
+the caps and a `Pending`-only producer hits the deadline or the
+operation cap. `Pending` consumes neither credit nor sequence.
+
+**Subscriptions** invert the flow: an authorizer runs once at
+`subscribe` (after auth and input validation), then trusted host
+code publishes events with `r.publish(name, event, now_ms)` —
+publishing is never a wire operation, but events are still
+schema-validated, pruned, and size-capped before entering any
+queue. Subscribers drain with `subscription_poll(id, ctx, max)`. A
+subscriber whose queue cannot hold an event is terminated as a
+slow consumer (counted in the `PublishReport`) instead of buffering
+without bound or silently dropping, which the subscriber would
+read as truth. Subscribers needing different filters register
+different procedure names; publish delivers to every live
+subscriber of the name.
+
+**Uploads** are chunked and assembled server-side:
+`open_upload(name, meta, declared_bytes, ctx)`, then
+`upload_chunk(id, seq, data_b64, ctx)` in sequence, then
+`finish_upload(id, ctx)`. Chunks are canonical base64
+(`base64_encode` / `base64_decode_strict`: no whitespace or
+URL-safe alphabet, padding only at the end, non-canonical trailing
+bits rejected), size-checked on the encoded text before decoding.
+An identical duplicate chunk is acknowledged without appending
+(safe retry); a conflicting duplicate, corrupt or empty framing, or
+crossing the declared/total cap closes the session and the
+uploader `fn(Value, Ctx, Vec<u8>) -> Result<Value, RpcError>` never
+runs. A sequence gap is rejected with the session intact. Finishing
+short of the declared size is `upload_incomplete`; a finish cannot
+be replayed.
+
+**Handler capture.** Blood stored function values cannot close
+over locals, so capture is explicit: `procedure_with_state(name,
+input, output, state, handler)` (or `.capture(state, handler)` on a
+built procedure) binds a `Value` the dispatcher clones into every
+call as the handler's extra argument. The
+`stream_procedure_with_state` / `subscription_procedure_with_state`
+/ `upload_procedure_with_state` constructors do the same for
+producers, authorizers, and uploaders. Captured state is size- and
+finiteness-checked at registration, is never sent to clients or
+folded into `describe`/the schema hash, and mutations inside a
+handler do not persist back — it is configuration/tenant context,
+not a shared mutable cell.
+
+Generated JS/TS/Blood/Python stubs cover unary procedures only; a
+registry that also carries stream procedures fails generation
+instead of emitting a stub that silently omits them (the schema
+hash covers stream procedures, so a stale stub handshake fails
+closed too).
+
 ## JSON codec
 
 `decode` / `encode` work on the `Value` type (`Null`, `Bool`, `Int`,
@@ -533,11 +626,16 @@ with two spaces for logs.
 
 ## Limits
 
-- Handlers and auth hooks are plain functions without captures, and
-  server handlers still speak `Value -> Value`; typing lives in the
-  schemas and the generated stubs.
-- No streaming, subscriptions, or file uploads: one request document,
-  one envelope document (batches included).
+- Server handlers still speak `Value -> Value` (captured state is a
+  cloned `Value`, not a typed closure or a shared mutable cell);
+  typing lives in the schemas and the generated stubs. Auth hooks
+  remain plain functions without captures.
+- Streaming, subscription, and upload sessions live in this
+  registry process: the host owns the socket/framing transport, and
+  sessions do not survive a restart or span instances (the shared
+  store covers rate limits and idempotency, not sessions).
+  Generated stubs cover unary procedures only and fail closed when
+  stream procedures are present.
 - `s_custom` checks run only on the server; generated clients treat
   the value as `any`/`unknown`. The check function cannot be
   hashed, so the mandatory revision is the drift signal — forget
@@ -557,12 +655,12 @@ with two spaces for logs.
 ## Development
 
 ```sh
-blood test --release   # 107 tests: codec, schemas, dispatch, auth, CSRF, limits, versioning, idempotency, codegen
+blood test --release   # 135 tests: codec, schemas, dispatch, auth, CSRF, limits, versioning, idempotency, codegen, streaming, subscriptions, uploads, framing, capture
 cd examples && blood run    # demo dispatch plus the generated stubs
 blood lint
 ```
 
-Requires Blood toolchain 0.0.28, pinned in `workspace.blood` and CI.
+Requires Blood toolchain 0.0.29, pinned in `workspace.blood` and CI.
 Blood is pre-alpha; APIs may change with the language.
 
 ## License

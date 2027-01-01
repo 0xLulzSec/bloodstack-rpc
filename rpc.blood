@@ -6,8 +6,11 @@ namespace bloodstack_rpc
 // requirement, a kind (query or mutation), a rate-limit cost, and a
 // handler function. Handlers are plain functions
 // (`fn(Value, Ctx) -> Result<Value, RpcError>`); Blood stored function
-// values cannot capture, so shared state belongs in globals of the
-// application or is rebuilt per call.
+// values cannot capture, so `procedure_with_state` /
+// `Procedure.capture` bind an explicit captured `Value` that the
+// dispatcher clones into every call (see stream.blood for the
+// streaming, subscription, and upload procedures, which capture the
+// same way).
 //
 // Secure defaults (fail closed):
 //   - A procedure requires a signed-in caller unless `.public()` is
@@ -161,7 +164,9 @@ fn is_reserved_code(code: str) -> bool {
         "rate_limited", "internal", "csrf_failed", "method_not_allowed",
         "unsupported_media_type", "version_unsupported",
         "idempotency_conflict", "idempotency_in_progress",
-        "transport_error", "timeout", "aborted"]
+        "transport_error", "timeout", "aborted", "stream_closed",
+        "stream_timeout", "slow_consumer", "too_many_sessions",
+        "upload_incomplete", "upload_conflict", "backpressure"]
     for r in reserved {
         if r == code {
             return true
@@ -540,6 +545,12 @@ pub struct Procedure {
     /// in generated stubs so callers migrate.
     deprecated: bool
     handler: fn(Value, Ctx) -> Result<Value, RpcError>
+    /// Captured state bound at registration (see `procedure_with_state`).
+    /// Cloned into every call; mutations inside a handler do not
+    /// persist back, so this is configuration/tenant context, not a
+    /// shared mutable cell.
+    state: Value
+    state_handler: Option<fn(Value, Ctx, Value) -> Result<Value, RpcError>>
 }
 
 /// Build a procedure. It requires a signed-in caller and counts as a
@@ -562,7 +573,45 @@ pub fn procedure(
         version: 1,
         deprecated: false,
         handler: handler,
+        state: .Null,
+        state_handler: .None,
     }
+}
+
+/// Build a procedure whose handler captures `state`: the dispatcher
+/// passes a clone of it as the handler's third argument on every
+/// call. This is the capture mechanism for a language whose stored
+/// function values cannot close over locals -- bind configuration,
+/// a tenant id, a table snapshot, or a capability descriptor here
+/// instead of reaching for application globals. The state is size-
+/// and finiteness-checked at registration and is never sent to
+/// clients or folded into `describe`/the schema hash (it may hold
+/// server-side detail); bump `.version(n)` when its meaning changes
+/// in a way clients must notice.
+pub fn procedure_with_state(
+    name: str,
+    input: Schema,
+    output: Schema,
+    state: Value,
+    handler: fn(Value, Ctx, Value) -> Result<Value, RpcError>,
+) -> Procedure {
+    let proc = procedure(name, input, output, unreachable_handler)
+    proc.state = state.clone()
+    proc.state_handler = .Some(handler)
+    proc
+}
+
+/// Bind captured state onto an existing procedure, replacing its
+/// handler with the state-taking form. See `procedure_with_state`.
+pub fn Procedure.capture(
+    p: Procedure,
+    state: Value,
+    handler: fn(Value, Ctx, Value) -> Result<Value, RpcError>,
+) -> Procedure {
+    let copy = p.clone()
+    copy.state = state.clone()
+    copy.state_handler = .Some(handler)
+    copy
 }
 
 pub fn Procedure.describe(p: Procedure, description: str) -> Procedure {
@@ -871,6 +920,15 @@ pub struct Registry {
     shared_store: Option<SharedStore>
     /// Minimal error details: see `set_minimal_error_details`.
     minimal_error_details: bool
+    /// Streaming/subscription/upload procedures (stream.blood),
+    /// sharing the unary name space: a name registers once, in one
+    /// kind only.
+    stream_procs: Map<str, StreamProcedure>
+    stream_order: Vec<str>
+    stream_limits: StreamLimits
+    /// Live stream/subscription/upload sessions by id.
+    sessions: Map<str, Session>
+    session_seq: u64
 }
 
 pub fn Registry.new() -> Registry {
@@ -889,6 +947,11 @@ pub fn Registry.new() -> Registry {
         cached_schema_hash: .None,
         shared_store: .None,
         minimal_error_details: false,
+        stream_procs: Map.new<str, StreamProcedure>(),
+        stream_order: Vec.new<str>(),
+        stream_limits: StreamLimits.default(),
+        sessions: Map.new<str, Session>(),
+        session_seq: 0,
     }
 }
 
@@ -1015,7 +1078,12 @@ pub fn Registry.register(mut r: Registry, proc: Procedure) -> Result<(), RpcErro
             "invalid output schema for procedure ${proc.name}: ${problem}",
         ))
     }
-    if r.procs.contains(proc.name) {
+    if value_exceeds(proc.state, 100000) || value_has_non_finite(proc.state) {
+        return .Err(err_bad_request(
+            "invalid captured state for procedure ${proc.name}: too large or non-finite",
+        ))
+    }
+    if r.procs.contains(proc.name) || r.stream_procs.contains(proc.name) {
         return .Err(err_bad_request("procedure already registered: ${proc.name}"))
     }
     r.procs.insert(proc.name.clone(), proc.clone())
@@ -1133,10 +1201,28 @@ pub fn Registry.describe(r: Registry, ctx: Ctx) -> Result<Value, RpcError> {
             list.push(item)
         }
     }
+    let streams = Vec.new<Value>()
+    for name in r.stream_order {
+        let proc = r.stream_procs.get_cloned(name)
+        if proc is .Some(p) {
+            let item = v_obj()
+            item.set("name", v_text(p.name))
+            item.set("description", v_text(p.description))
+            item.set("kind", v_text(stream_kind_name(p.kind)))
+            item.set("auth", auth_value(p.auth))
+            item.set("cost", v_int(p.cost.to_i64()))
+            item.set("version", v_int(p.version.to_i64()))
+            item.set("deprecated", v_bool(p.deprecated))
+            item.set("input", schema_value(p.input))
+            item.set("output", schema_value(p.output))
+            streams.push(item)
+        }
+    }
     let out = v_obj()
     out.set("v", v_int(protocol_version().to_i64()))
     out.set("schema_hash", v_text(r.schema_hash()))
     out.set("procedures", v_list(list))
+    out.set("streams", v_list(streams))
     .Ok(out)
 }
 
@@ -1192,6 +1278,22 @@ fn compute_schema_hash(r: Registry) -> str {
                 .Query => "|query",
                 .Mutation => "|mutation",
             })
+            canonical.push("|${encode(auth_value(p.auth))}")
+            canonical.push("|ver${p.version}")
+            if p.deprecated {
+                canonical.push("|deprecated")
+            }
+            canonical.push("|in${encode(schema_value(p.input))}")
+            canonical.push("|out${encode(schema_value(p.output))}")
+        }
+    }
+    let stream_names = r.stream_order.clone()
+    stream_names.sort()
+    for name in stream_names {
+        let proc = r.stream_procs.get_cloned(name)
+        if proc is .Some(p) {
+            canonical.push("|stream:${p.name}")
+            canonical.push("|${stream_kind_name(p.kind)}")
             canonical.push("|${encode(auth_value(p.auth))}")
             canonical.push("|ver${p.version}")
             if p.deprecated {
@@ -1976,7 +2078,13 @@ fn Registry.call_inner(
         }
     }
     let handler = proc.handler
-    let result = match handler(input.clone(), ctx.clone()) {
+    let dispatched = match proc.state_handler {
+        .Some(state_handler) => state_handler(
+            input.clone(), ctx.clone(), proc.state.clone(),
+        ),
+        .None => handler(input.clone(), ctx.clone()),
+    }
+    let result = match dispatched {
         .Err(e) => {
             let clean = sanitize_handler_error(e)
             let completed = clean.code != "internal"

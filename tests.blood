@@ -2568,3 +2568,904 @@ test "rumi duplicate case-variant csrf headers fail closed" {
     }
     assert r.handle_http(many, anon(), http_policy_cookie([]), 1000).status == 400
 }
+
+// ---------- streaming / subscription / upload ----------
+
+fn count_producer(_input: Value, _ctx: Ctx, seq: u64) -> Result<StreamStep, RpcError> {
+    if seq < 3 {
+        let out = v_obj()
+        out.set("n", v_int(seq.to_i64()))
+        .Ok(StreamStep.Chunk(out))
+    } else {
+        .Ok(StreamStep.End)
+    }
+}
+
+fn endless_producer(_input: Value, _ctx: Ctx, seq: u64) -> Result<StreamStep, RpcError> {
+    let out = v_obj()
+    out.set("n", v_int(seq.to_i64()))
+    .Ok(StreamStep.Chunk(out))
+}
+
+fn pending_producer(_input: Value, ctx: Ctx, seq: u64) -> Result<StreamStep, RpcError> {
+    if (ctx.now_ms ?? 0) < 2000 {
+        .Ok(StreamStep.Pending)
+    } else if seq < 1 {
+        let out = v_obj()
+        out.set("n", v_int(seq.to_i64()))
+        .Ok(StreamStep.Chunk(out))
+    } else {
+        .Ok(StreamStep.End)
+    }
+}
+
+fn big_chunk_producer(_input: Value, _ctx: Ctx, _seq: u64) -> Result<StreamStep, RpcError> {
+    let text = ""
+    for _i in 0..100 {
+        text.push("x")
+    }
+    let out = v_obj()
+    out.set("msg", v_text(text))
+    .Ok(StreamStep.Chunk(out))
+}
+
+fn bad_chunk_producer(_input: Value, _ctx: Ctx, _seq: u64) -> Result<StreamStep, RpcError> {
+    .Ok(StreamStep.Chunk(v_text("not an object")))
+}
+
+fn spoof_error_producer(_input: Value, _ctx: Ctx, _seq: u64) -> Result<StreamStep, RpcError> {
+    .Err(rpc_error("stream_timeout", "fake timeout"))
+}
+
+fn state_producer(
+    _input: Value,
+    _ctx: Ctx,
+    state: Value,
+    seq: u64,
+) -> Result<StreamStep, RpcError> {
+    if seq < 2 {
+        let label = (state.get("label") ?? v_text("?")).as_text() ?? "?"
+        let out = v_obj()
+        out.set("msg", v_text("${label}-${seq}"))
+        .Ok(StreamStep.Chunk(out))
+    } else {
+        .Ok(StreamStep.End)
+    }
+}
+
+fn topic_authorizer(input: Value, _ctx: Ctx) -> Result<(), RpcError> {
+    let topic = (input.get("topic") ?? v_text("")).as_text() ?? ""
+    if topic == "secret" {
+        .Err(err_forbidden("no secret topics"))
+    } else {
+        .Ok(())
+    }
+}
+
+fn upload_handler(meta: Value, _ctx: Ctx, bytes: Vec<u8>) -> Result<Value, RpcError> {
+    let out = v_obj()
+    out.set("name", v_text((meta.get("name") ?? v_text("")).as_text() ?? ""))
+    out.set("size", v_int(bytes.len().to_i64()))
+    out.set("first", v_int(if bytes.len() > 0 { bytes[0].to_i64() } else { -1 }))
+    .Ok(out)
+}
+
+fn state_upload_handler(
+    meta: Value,
+    _ctx: Ctx,
+    state: Value,
+    bytes: Vec<u8>,
+) -> Result<Value, RpcError> {
+    let prefix = (state.get("prefix") ?? v_text("")).as_text() ?? ""
+    let name = (meta.get("name") ?? v_text("")).as_text() ?? ""
+    let out = v_obj()
+    out.set("name", v_text("${prefix}${name}"))
+    out.set("size", v_int(bytes.len().to_i64()))
+    out.set("first", v_int(if bytes.len() > 0 { bytes[0].to_i64() } else { -1 }))
+    .Ok(out)
+}
+
+fn captured_handler(_input: Value, _ctx: Ctx, state: Value) -> Result<Value, RpcError> {
+    let out = v_obj()
+    out.set("tenant", v_text((state.get("tenant") ?? v_text("")).as_text() ?? ""))
+    .Ok(out)
+}
+
+fn stream_test_registry() -> Registry {
+    let r = Registry.new()
+    let _a = r.register_stream(stream_procedure(
+        "count", s_object([]), s_object([field("n", s_int())]), count_producer,
+    ).public())
+    let _b = r.register_stream(subscription_procedure(
+        "events",
+        s_object([field("topic", s_text())]),
+        s_object([field("msg", s_text())]),
+        topic_authorizer,
+    ).public())
+    let _c = r.register_stream(upload_procedure(
+        "files.put",
+        s_object([field("name", s_text())]),
+        s_object([field("name", s_text()), field("size", s_int()), field("first", s_int())]),
+        upload_handler,
+    ).public())
+    r
+}
+
+fn must_session_id(result: Result<str, RpcError>) -> str {
+    match result {
+        .Ok(id) => id.clone(),
+        .Err(e) => {
+            assert false
+            e.code.clone()
+        }
+    }
+}
+
+fn session_err_code(result: Result<str, RpcError>) -> str {
+    match result {
+        .Ok(_) => "ok",
+        .Err(e) => e.code.clone(),
+    }
+}
+
+fn frame_err_code(result: Result<StreamFrame, RpcError>) -> str {
+    match result {
+        .Ok(_) => "ok",
+        .Err(e) => e.code.clone(),
+    }
+}
+
+fn small_stream_limits() -> StreamLimits {
+    StreamLimits.default()
+}
+
+test "stream delivers chunks in order then end closes" {
+    let r = stream_test_registry()
+    let id = must_session_id(r.open_stream("count", v_obj(), anon()))
+    for expected in 0..3 {
+        match r.stream_next(id, anon()) {
+            .Ok(.Chunk { seq, data }) => {
+                assert seq == expected
+                assert ((data.get("n") ?? v_int(-1)).as_int() ?? -1) == expected.to_i64()
+            }
+            _ => assert false,
+        }
+    }
+    match r.stream_next(id, anon()) {
+        .Ok(.End { chunks, bytes }) => {
+            assert chunks == 3
+            assert bytes > 0
+        }
+        _ => assert false,
+    }
+    assert r.session_count() == 0
+    assert frame_err_code(r.stream_next(id, anon())) == "stream_closed"
+}
+
+test "stream backpressure without credit and grant saturates" {
+    let r = stream_test_registry()
+    let id = must_session_id(r.open_stream_with_credits("count", v_obj(), anon(), 1))
+    match r.stream_next(id, anon()) {
+        .Ok(.Chunk { seq, .. }) => assert seq == 0,
+        _ => assert false,
+    }
+    // No credit: Backpressure, sequence does not advance.
+    match r.stream_next(id, anon()) {
+        .Ok(.Backpressure { seq, credits }) => {
+            assert seq == 1
+            assert credits == 0
+        }
+        _ => assert false,
+    }
+    match r.stream_grant(id, anon(), 0) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "bad_request",
+    }
+    // A giant grant saturates at the chunk cap instead of overflowing.
+    match r.stream_grant(id, anon(), 999999999) {
+        .Ok(balance) => assert balance == 1024,
+        .Err(_) => assert false,
+    }
+    match r.stream_next(id, anon()) {
+        .Ok(.Chunk { seq, .. }) => assert seq == 1,
+        _ => assert false,
+    }
+}
+
+test "stream pending consumes neither credit nor sequence" {
+    let r = Registry.new()
+    let _a = r.register_stream(stream_procedure(
+        "slow", s_object([]), s_object([field("n", s_int())]), pending_producer,
+    ).public())
+    let id = must_session_id(r.open_stream_with_credits("slow", v_obj(), anon(), 1))
+    match r.stream_next(id, anon()) {
+        .Ok(.Pending { seq }) => assert seq == 0,
+        _ => assert false,
+    }
+    let later = Ctx.anonymous().with_now_ms(2000)
+    match r.stream_next(id, later) {
+        .Ok(.Chunk { seq, .. }) => assert seq == 0,
+        _ => assert false,
+    }
+}
+
+test "stream endless producer hits chunk cap and closes" {
+    let r = Registry.new()
+    let lim = small_stream_limits()
+    lim.max_stream_chunks = 3
+    match r.set_stream_limits(lim) { .Ok(_) => {}, .Err(_) => assert false }
+    let _a = r.register_stream(stream_procedure(
+        "endless", s_object([]), s_object([field("n", s_int())]), endless_producer,
+    ).public())
+    let id = must_session_id(r.open_stream_with_credits("endless", v_obj(), anon(), 3))
+    for _i in 0..3 {
+        match r.stream_next(id, anon()) {
+            .Ok(.Chunk { .. }) => {},
+            _ => assert false,
+        }
+    }
+    let _g = r.stream_grant(id, anon(), 3)
+    assert frame_err_code(r.stream_next(id, anon())) == "payload_too_large"
+    assert r.session_count() == 0
+}
+
+test "stream total byte cap and oversized chunk close fail closed" {
+    let r = stream_test_registry()
+    let lim = small_stream_limits()
+    lim.max_stream_bytes = 10
+    match r.set_stream_limits(lim) { .Ok(_) => {}, .Err(_) => assert false }
+    let id = must_session_id(r.open_stream("count", v_obj(), anon()))
+    match r.stream_next(id, anon()) {
+        .Ok(.Chunk { .. }) => {},
+        _ => assert false,
+    }
+    assert frame_err_code(r.stream_next(id, anon())) == "payload_too_large"
+    assert r.session_count() == 0
+
+    let r2 = Registry.new()
+    let lim2 = small_stream_limits()
+    lim2.max_chunk_bytes = 8
+    match r2.set_stream_limits(lim2) { .Ok(_) => {}, .Err(_) => assert false }
+    let _a = r2.register_stream(stream_procedure(
+        "big", s_object([]), s_object([field("msg", s_text())]), big_chunk_producer,
+    ).public())
+    let id2 = must_session_id(r2.open_stream("big", v_obj(), anon()))
+    assert frame_err_code(r2.stream_next(id2, anon())) == "payload_too_large"
+    assert r2.session_count() == 0
+}
+
+test "stream bad chunk is masked and producer error codes cannot spoof" {
+    let r = Registry.new()
+    let _a = r.register_stream(stream_procedure(
+        "bad", s_object([]), s_object([field("n", s_int())]), bad_chunk_producer,
+    ).public())
+    let _b = r.register_stream(stream_procedure(
+        "spoof", s_object([]), s_object([field("n", s_int())]), spoof_error_producer,
+    ).public())
+    let id = must_session_id(r.open_stream("bad", v_obj(), anon()))
+    assert frame_err_code(r.stream_next(id, anon())) == "internal"
+    let id2 = must_session_id(r.open_stream("spoof", v_obj(), anon()))
+    assert frame_err_code(r.stream_next(id2, anon())) == "handler_error"
+    assert r.session_count() == 0
+}
+
+test "stream cancel mid stream and other caller cannot cancel or pull" {
+    let r = stream_test_registry()
+    let owner = user_ctx("ana", [])
+    let id = must_session_id(r.open_stream("count", v_obj(), owner))
+    let stranger = user_ctx("bob", [])
+    assert frame_err_code(r.stream_next(id, stranger)) == "forbidden"
+    match r.stream_cancel(id, stranger) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "forbidden",
+    }
+    // Session intact for the owner after both attempts.
+    match r.stream_next(id, owner) {
+        .Ok(.Chunk { seq, .. }) => assert seq == 0,
+        _ => assert false,
+    }
+    match r.stream_cancel(id, owner) { .Ok(_) => {}, .Err(_) => assert false }
+    assert frame_err_code(r.stream_next(id, owner)) == "stream_closed"
+    match r.stream_cancel(id, owner) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "stream_closed",
+    }
+}
+
+test "stream auth defaults closed and revoked role closes session" {
+    let r = Registry.new()
+    let _a = r.register_stream(stream_procedure(
+        "guarded", s_object([]), s_object([field("n", s_int())]), count_producer,
+    ).require_role("admin"))
+    assert session_err_code(r.open_stream("guarded", v_obj(), anon())) == "unauthorized"
+    let admin = user_ctx("ana", ["admin"])
+    let id = must_session_id(r.open_stream("guarded", v_obj(), admin))
+    let demoted = user_ctx("ana", [])
+    assert frame_err_code(r.stream_next(id, demoted)) == "forbidden"
+    assert r.session_count() == 0
+}
+
+test "stream unknown wrong kind and minimal details masking" {
+    let r = stream_test_registry()
+    assert session_err_code(r.open_stream("nope", v_obj(), anon())) == "not_found"
+    // A subscription name is not openable as a stream (and vice versa).
+    let topic = v_obj()
+    topic.set("topic", v_text("news"))
+    assert session_err_code(r.open_stream("events", topic, anon())) == "not_found"
+    r.set_minimal_error_details(true)
+    assert session_err_code(r.open_stream("nope", v_obj(), anon())) == "unauthorized"
+    assert session_err_code(r.open_stream("count", v_obj(), anon())) == "ok"
+}
+
+test "stream deadline timeout and clock regression close" {
+    let r = stream_test_registry()
+    let id = must_session_id(r.open_stream("count", v_obj(), anon()))
+    let late = Ctx.anonymous().with_now_ms(1000 + 300001)
+    assert frame_err_code(r.stream_next(id, late)) == "stream_timeout"
+    assert r.session_count() == 0
+    let id2 = must_session_id(r.open_stream("count", v_obj(), anon()))
+    let early = Ctx.anonymous().with_now_ms(999)
+    assert frame_err_code(r.stream_next(id2, early)) == "stream_timeout"
+    assert r.session_count() == 0
+}
+
+test "stream session caps per caller and registry" {
+    let r = stream_test_registry()
+    let lim = small_stream_limits()
+    lim.max_sessions = 3
+    lim.max_sessions_per_caller = 2
+    match r.set_stream_limits(lim) { .Ok(_) => {}, .Err(_) => assert false }
+    let _a = must_session_id(r.open_stream("count", v_obj(), anon()))
+    let _b = must_session_id(r.open_stream("count", v_obj(), anon()))
+    assert session_err_code(r.open_stream("count", v_obj(), anon()))
+        == "too_many_sessions"
+    let other = user_ctx("ana", [])
+    let _c = must_session_id(r.open_stream("count", v_obj(), other))
+    let third = user_ctx("bob", [])
+    assert session_err_code(r.open_stream("count", v_obj(), third))
+        == "too_many_sessions"
+}
+
+test "stream session operation cap bounds pending spinning" {
+    let r = Registry.new()
+    let lim = small_stream_limits()
+    lim.max_session_ops = 2
+    match r.set_stream_limits(lim) { .Ok(_) => {}, .Err(_) => assert false }
+    let _a = r.register_stream(stream_procedure(
+        "slow", s_object([]), s_object([field("n", s_int())]), pending_producer,
+    ).public())
+    let id = must_session_id(r.open_stream("slow", v_obj(), anon()))
+    match r.stream_next(id, anon()) { .Ok(.Pending { .. }) => {}, _ => assert false }
+    match r.stream_next(id, anon()) { .Ok(.Pending { .. }) => {}, _ => assert false }
+    assert frame_err_code(r.stream_next(id, anon())) == "stream_closed"
+    assert r.session_count() == 0
+}
+
+test "stream open without clock fails closed even with rate limiting off" {
+    let r = stream_test_registry()
+    let lim = Limits.default()
+    lim.rate_max_cost = 0
+    match r.set_limits(lim) { .Ok(_) => {}, .Err(_) => assert false }
+    assert session_err_code(r.open_stream("count", v_obj(), Ctx.anonymous()))
+        == "internal"
+    assert r.session_count() == 0
+}
+
+test "subscription publish poll in order with partial drain" {
+    let r = stream_test_registry()
+    let topic = v_obj()
+    topic.set("topic", v_text("news"))
+    let id = must_session_id(r.subscribe("events", topic, anon()))
+    for msg in ["one", "two", "three"] {
+        let event = v_obj()
+        event.set("msg", v_text(msg))
+        match r.publish("events", event, 1000) {
+            .Ok(report) => {
+                assert report.delivered == 1
+                assert report.terminated == 0
+            }
+            .Err(_) => assert false,
+        }
+    }
+    match r.subscription_poll(id, anon(), 2) {
+        .Ok(events) => {
+            assert events.len() == 2
+            assert ((events[0].get("msg") ?? v_text("")).as_text() ?? "") == "one"
+            assert ((events[1].get("msg") ?? v_text("")).as_text() ?? "") == "two"
+        }
+        .Err(_) => assert false,
+    }
+    match r.subscription_poll(id, anon(), 2) {
+        .Ok(events) => assert events.len() == 1,
+        .Err(_) => assert false,
+    }
+    match r.subscription_poll(id, anon(), 2) {
+        .Ok(events) => assert events.len() == 0,
+        .Err(_) => assert false,
+    }
+}
+
+test "subscription slow consumer is terminated not buffered" {
+    let r = stream_test_registry()
+    let lim = small_stream_limits()
+    lim.max_queue_events = 2
+    match r.set_stream_limits(lim) { .Ok(_) => {}, .Err(_) => assert false }
+    let topic = v_obj()
+    topic.set("topic", v_text("news"))
+    let id = must_session_id(r.subscribe("events", topic, anon()))
+    for msg in ["one", "two"] {
+        let event = v_obj()
+        event.set("msg", v_text(msg))
+        match r.publish("events", event, 1000) {
+            .Ok(report) => assert report.delivered == 1,
+            .Err(_) => assert false,
+        }
+    }
+    let event = v_obj()
+    event.set("msg", v_text("three"))
+    match r.publish("events", event, 1000) {
+        .Ok(report) => {
+            assert report.delivered == 0
+            assert report.terminated == 1
+            assert report.subscribers == 1
+        }
+        .Err(_) => assert false,
+    }
+    assert r.session_count() == 0
+    match r.subscription_poll(id, anon(), 1) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "stream_closed",
+    }
+}
+
+test "subscription queue byte cap terminates slow consumer" {
+    let r = stream_test_registry()
+    let lim = small_stream_limits()
+    lim.max_queue_bytes = 32
+    match r.set_stream_limits(lim) { .Ok(_) => {}, .Err(_) => assert false }
+    let topic = v_obj()
+    topic.set("topic", v_text("news"))
+    let _id = must_session_id(r.subscribe("events", topic, anon()))
+    let event = v_obj()
+    event.set("msg", v_text("0123456789"))
+    match r.publish("events", event, 1000) {
+        .Ok(report) => assert report.delivered == 1,
+        .Err(_) => assert false,
+    }
+    let event2 = v_obj()
+    event2.set("msg", v_text("0123456789"))
+    match r.publish("events", event2, 1000) {
+        .Ok(report) => assert report.terminated == 1,
+        .Err(_) => assert false,
+    }
+}
+
+test "subscription authorizer deny invalid event and publish guards" {
+    let r = stream_test_registry()
+    let secret = v_obj()
+    secret.set("topic", v_text("secret"))
+    assert session_err_code(r.subscribe("events", secret, anon())) == "forbidden"
+    assert r.session_count() == 0
+    let topic = v_obj()
+    topic.set("topic", v_text("news"))
+    let id = must_session_id(r.subscribe("events", topic, anon()))
+    // Invalid event is rejected before any queue sees it.
+    match r.publish("events", v_text("not an object"), 1000) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "bad_request",
+    }
+    match r.publish("nope", v_obj(), 1000) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "not_found",
+    }
+    match r.publish("count", v_obj(), 1000) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "bad_request",
+    }
+    match r.subscription_poll(id, anon(), 1) {
+        .Ok(events) => assert events.len() == 0,
+        .Err(_) => assert false,
+    }
+    // Poll bounds and ownership.
+    match r.subscription_poll(id, anon(), 0) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "bad_request",
+    }
+    match r.subscription_poll(id, user_ctx("bob", []), 1) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "forbidden",
+    }
+    match r.unsubscribe(id, anon()) { .Ok(_) => {}, .Err(_) => assert false }
+    match r.subscription_poll(id, anon(), 1) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "stream_closed",
+    }
+}
+
+test "upload assembles chunks duplicate ack gap intact finish" {
+    let r = stream_test_registry()
+    let meta = v_obj()
+    meta.set("name", v_text("hello.txt"))
+    let id = must_session_id(r.open_upload("files.put", meta, .Some(5), anon()))
+    match r.upload_chunk(id, 0, "aGVs", anon()) {
+        .Ok(ack) => {
+            assert ack.received_bytes == 3
+            assert ack.next_seq == 1
+            assert !ack.duplicate
+        }
+        .Err(_) => assert false,
+    }
+    // Identical duplicate: acknowledged, not appended twice.
+    match r.upload_chunk(id, 0, "aGVs", anon()) {
+        .Ok(ack) => {
+            assert ack.received_bytes == 3
+            assert ack.duplicate
+        }
+        .Err(_) => assert false,
+    }
+    // Gap: rejected, session intact.
+    match r.upload_chunk(id, 5, "bG8=", anon()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "bad_request",
+    }
+    match r.upload_chunk(id, 1, "bG8=", anon()) {
+        .Ok(ack) => assert ack.received_bytes == 5,
+        .Err(_) => assert false,
+    }
+    match r.finish_upload(id, anon()) {
+        .Ok(result) => {
+            assert ((result.get("size") ?? v_int(-1)).as_int() ?? -1) == 5
+            assert ((result.get("first") ?? v_int(-1)).as_int() ?? -1) == 104
+            assert ((result.get("name") ?? v_text("")).as_text() ?? "") == "hello.txt"
+        }
+        .Err(_) => assert false,
+    }
+    // Finish cannot be replayed.
+    match r.finish_upload(id, anon()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "stream_closed",
+    }
+}
+
+test "upload exceeding declared or total cap closes before handler" {
+    let r = stream_test_registry()
+    let meta = v_obj()
+    meta.set("name", v_text("x"))
+    // Declaration past the cap is refused at open.
+    assert session_err_code(r.open_upload("files.put", meta, .Some(99999999), anon()))
+        == "payload_too_large"
+    let id = must_session_id(r.open_upload("files.put", meta, .Some(3), anon()))
+    match r.upload_chunk(id, 0, "aGVsbG8=", anon()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "payload_too_large",
+    }
+    assert r.session_count() == 0
+    match r.finish_upload(id, anon()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "stream_closed",
+    }
+    // Total cap without a declaration.
+    let lim = small_stream_limits()
+    lim.max_upload_bytes = 4
+    match r.set_stream_limits(lim) { .Ok(_) => {}, .Err(_) => assert false }
+    let id2 = must_session_id(r.open_upload("files.put", meta, .None, anon()))
+    match r.upload_chunk(id2, 0, "aGVsbG8=", anon()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "payload_too_large",
+    }
+    assert r.session_count() == 0
+}
+
+test "upload conflicting duplicate corrupt and empty chunks close" {
+    let r = stream_test_registry()
+    let meta = v_obj()
+    meta.set("name", v_text("x"))
+    let id = must_session_id(r.open_upload("files.put", meta, .None, anon()))
+    match r.upload_chunk(id, 0, "aGVs", anon()) { .Ok(_) => {}, .Err(_) => assert false }
+    match r.upload_chunk(id, 0, "d29y", anon()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "upload_conflict",
+    }
+    assert r.session_count() == 0
+    for bad in ["!!==", "QR==", "", "aGVsbG8", "YQ==YQ=="] {
+        let bad_id = must_session_id(r.open_upload("files.put", meta, .None, anon()))
+        match r.upload_chunk(bad_id, 0, bad, anon()) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.code == "bad_request",
+        }
+        assert r.session_count() == 0
+    }
+}
+
+test "upload incomplete finish abort and chunk caps" {
+    let r = stream_test_registry()
+    let meta = v_obj()
+    meta.set("name", v_text("x"))
+    let id = must_session_id(r.open_upload("files.put", meta, .Some(5), anon()))
+    match r.upload_chunk(id, 0, "aGVs", anon()) { .Ok(_) => {}, .Err(_) => assert false }
+    match r.finish_upload(id, anon()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "upload_incomplete",
+    }
+    let id2 = must_session_id(r.open_upload("files.put", meta, .None, anon()))
+    match r.abort_upload(id2, anon()) { .Ok(_) => {}, .Err(_) => assert false }
+    match r.finish_upload(id2, anon()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "stream_closed",
+    }
+    // Per-chunk cap is checked on the encoded text before decoding.
+    let lim = small_stream_limits()
+    lim.max_chunk_bytes = 2
+    match r.set_stream_limits(lim) { .Ok(_) => {}, .Err(_) => assert false }
+    let id3 = must_session_id(r.open_upload("files.put", meta, .None, anon()))
+    match r.upload_chunk(id3, 0, "aGVsbG8=", anon()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "payload_too_large",
+    }
+    // Chunk-count cap.
+    let lim2 = small_stream_limits()
+    lim2.max_upload_chunks = 1
+    match r.set_stream_limits(lim2) { .Ok(_) => {}, .Err(_) => assert false }
+    let id4 = must_session_id(r.open_upload("files.put", meta, .None, anon()))
+    match r.upload_chunk(id4, 0, "aGVs", anon()) { .Ok(_) => {}, .Err(_) => assert false }
+    match r.upload_chunk(id4, 1, "bG8=", anon()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "payload_too_large",
+    }
+    assert r.session_count() == 0
+}
+
+test "upload other caller cannot feed or finish" {
+    let r = stream_test_registry()
+    let meta = v_obj()
+    meta.set("name", v_text("x"))
+    let owner = user_ctx("ana", [])
+    let id = must_session_id(r.open_upload("files.put", meta, .Some(3), owner))
+    let stranger = user_ctx("bob", [])
+    match r.upload_chunk(id, 0, "aGVs", stranger) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "forbidden",
+    }
+    match r.finish_upload(id, stranger) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "forbidden",
+    }
+    match r.upload_chunk(id, 0, "aGVs", owner) { .Ok(_) => {}, .Err(_) => assert false }
+    match r.finish_upload(id, owner) { .Ok(_) => {}, .Err(_) => assert false }
+}
+
+test "base64 round trip and strict canonical decoding" {
+    let data = Vec.new<u8>()
+    for i in 0..256 {
+        data.push(i.to_u8())
+    }
+    let encoded = base64_encode(data)
+    match base64_decode_strict(encoded, 256) {
+        .Ok(decoded) => {
+            assert decoded.len() == 256
+            for i in 0..256 {
+                assert decoded[i].to_u64() == i
+            }
+        }
+        .Err(_) => assert false,
+    }
+    assert base64_encode(Vec.new<u8>()) == ""
+    let hello = Vec.new<u8>()
+    for b in [104u64, 101, 108, 108, 111] {
+        hello.push(b.to_u8())
+    }
+    assert base64_encode(hello) == "aGVsbG8="
+    for bad in ["aGVs bG8=", "ab-_", "aGVsbG8", "YQ==YQ==", "QR==", "====", "YQ=A"] {
+        match base64_decode_strict(bad, 1024) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.code == "bad_request",
+        }
+    }
+    // An absurd cap is refused instead of overflowing the length math.
+    match base64_decode_strict("YQ==", 999999999999) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "payload_too_large",
+    }
+    // Encoded length past the cap is refused before decoding.
+    match base64_decode_strict("aGVsbG8=", 2) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "payload_too_large",
+    }
+}
+
+test "stream framing round trip and ambiguous frames rejected" {
+    let data = v_obj()
+    data.set("n", v_int(7))
+    let text = stream_frame_json("s-1-abc", StreamFrame.Chunk { seq: 7, data: data })
+    match parse_stream_frame(text, 65536) {
+        .Ok(parsed) => {
+            assert parsed.id == "s-1-abc"
+            match parsed.frame {
+                .Chunk { seq, data } => {
+                    assert seq == 7
+                    assert ((data.get("n") ?? v_int(-1)).as_int() ?? -1) == 7
+                }
+                _ => assert false,
+            }
+        }
+        .Err(_) => assert false,
+    }
+    match parse_stream_frame(
+        stream_frame_json("s-1", StreamFrame.End { chunks: 3, bytes: 21 }), 65536,
+    ) {
+        .Ok(parsed) => match parsed.frame {
+            .End { chunks, bytes } => assert chunks == 3 && bytes == 21,
+            _ => assert false,
+        },
+        .Err(_) => assert false,
+    }
+    match parse_stream_frame(
+        stream_frame_json("s-1", StreamFrame.Grant { credits: 4 }), 65536,
+    ) {
+        .Ok(parsed) => match parsed.frame {
+            .Grant { credits } => assert credits == 4,
+            _ => assert false,
+        },
+        .Err(_) => assert false,
+    }
+    let bad_frames = [
+        "{\"v\":1,\"stream\":\"s-1\",\"type\":\"chunk\",\"seq\":0,\"data\":1,\"extra\":2}",
+        "{\"v\":1,\"v\":1,\"stream\":\"s-1\",\"type\":\"cancel\"}",
+        "{\"v\":2,\"stream\":\"s-1\",\"type\":\"cancel\"}",
+        "{\"v\":1,\"stream\":\"s-1\",\"type\":\"chunk\",\"seq\":-1,\"data\":1}",
+        "{\"v\":1,\"stream\":\"s-1\",\"type\":\"chunk\",\"seq\":1.5,\"data\":1}",
+        "{\"v\":1,\"stream\":\"s-1\",\"type\":\"chunk\",\"seq\":\"0\",\"data\":1}",
+        "{\"v\":1,\"stream\":\"s 1\",\"type\":\"cancel\"}",
+        "{\"v\":1,\"stream\":\"s-1\",\"type\":\"explode\"}",
+        "{\"v\":1,\"stream\":\"s-1\",\"type\":\"grant\",\"credits\":0}",
+        "{\"v\":1,\"stream\":\"s-1\",\"type\":\"error\",\"code\":\"Bad Code\",\"message\":\"x\"}",
+        "not json",
+        "[1,2]",
+    ]
+    for bad in bad_frames {
+        match parse_stream_frame(bad, 65536) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.code == "bad_request",
+        }
+    }
+    match parse_stream_frame(text, 4) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "payload_too_large",
+    }
+}
+
+test "upload chunk framing round trip and strict shape" {
+    let text = upload_chunk_frame_json("s-9-x", 2, "aGVs")
+    match parse_upload_chunk_frame(text, 65536) {
+        .Ok(parsed) => {
+            assert parsed.id == "s-9-x"
+            assert parsed.seq == 2
+            assert parsed.data_b64 == "aGVs"
+        }
+        .Err(_) => assert false,
+    }
+    for bad in [
+        "{\"v\":1,\"stream\":\"s-9\",\"type\":\"upload_chunk\",\"seq\":0,\"data_b64\":\"aGVs\",\"x\":1}",
+        "{\"v\":1,\"stream\":\"s-9\",\"type\":\"chunk\",\"seq\":0,\"data_b64\":\"aGVs\"}",
+        "{\"v\":1,\"stream\":\"s-9\",\"type\":\"upload_chunk\",\"seq\":0,\"data_b64\":3}",
+        "{\"v\":1,\"stream\":\"s-9\",\"type\":\"upload_chunk\",\"seq\":-1,\"data_b64\":\"aGVs\"}",
+    ] {
+        match parse_upload_chunk_frame(bad, 65536) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.code == "bad_request",
+        }
+    }
+}
+
+test "handler capture binds state for unary stream and upload" {
+    let r = Registry.new()
+    let tenant = v_obj()
+    tenant.set("tenant", v_text("acme"))
+    let _a = r.register(procedure_with_state(
+        "who.tenant", s_object([]), s_object([field("tenant", s_text())]),
+        tenant, captured_handler,
+    ).public())
+    let env = r.call("who.tenant", v_obj(), anon())
+    assert env.ok
+    assert encode(env.to_value()).contains("acme")
+    // Capture builder on an existing procedure.
+    let tenant2 = v_obj()
+    tenant2.set("tenant", v_text("globex"))
+    let _b = r.register(procedure(
+        "who.tenant2", s_object([]), s_object([field("tenant", s_text())]),
+        echo_handler,
+    ).public().capture(tenant2, captured_handler))
+    assert encode(r.call("who.tenant2", v_obj(), anon()).to_value()).contains("globex")
+
+    let label = v_obj()
+    label.set("label", v_text("job"))
+    let _c = r.register_stream(stream_procedure_with_state(
+        "jobs", s_object([]), s_object([field("msg", s_text())]), label, state_producer,
+    ).public())
+    let id = must_session_id(r.open_stream("jobs", v_obj(), anon()))
+    match r.stream_next(id, anon()) {
+        .Ok(.Chunk { data, .. }) => {
+            assert ((data.get("msg") ?? v_text("")).as_text() ?? "") == "job-0"
+        }
+        _ => assert false,
+    }
+    let prefix = v_obj()
+    prefix.set("prefix", v_text("up/"))
+    let _d = r.register_stream(upload_procedure_with_state(
+        "files.state",
+        s_object([field("name", s_text())]),
+        s_object([field("name", s_text()), field("size", s_int()), field("first", s_int())]),
+        prefix, state_upload_handler,
+    ).public())
+    let meta = v_obj()
+    meta.set("name", v_text("a.txt"))
+    let up = must_session_id(r.open_upload("files.state", meta, .Some(3), anon()))
+    match r.upload_chunk(up, 0, "aGVs", anon()) { .Ok(_) => {}, .Err(_) => assert false }
+    match r.finish_upload(up, anon()) {
+        .Ok(result) => {
+            assert ((result.get("name") ?? v_text("")).as_text() ?? "") == "up/a.txt"
+        }
+        .Err(_) => assert false,
+    }
+}
+
+test "stream registration collisions invalid state and limits validation" {
+    let r = stream_test_registry()
+    // Name already used by a stream procedure.
+    match r.register(procedure("count", s_any(), s_any(), echo_handler).public()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "bad_request",
+    }
+    match r.register_stream(stream_procedure(
+        "count", s_object([]), s_object([]), count_producer,
+    ).public()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "bad_request",
+    }
+    // Non-finite captured state is refused at registration.
+    let inf: f64 = 1.0 / 0.0
+    match r.register_stream(stream_procedure_with_state(
+        "badstate", s_object([]), s_object([field("msg", s_text())]),
+        v_float(inf), state_producer,
+    ).public()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "bad_request",
+    }
+    // Invalid stream limits keep the previous set.
+    let lim = small_stream_limits()
+    lim.max_chunk_bytes = 0
+    match r.set_stream_limits(lim) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "bad_request",
+    }
+    assert r.stream_limits().max_chunk_bytes == 65536
+    let lim2 = small_stream_limits()
+    lim2.max_sessions_per_caller = lim2.max_sessions + 1
+    match r.set_stream_limits(lim2) {
+        .Ok(_) => assert false,
+        .Err(_) => {},
+    }
+}
+
+test "describe schema hash and codegen cover stream procedures" {
+    let plain = test_registry()
+    let plain_hash = plain.schema_hash()
+    let r = stream_test_registry()
+    assert r.schema_hash() != plain_hash
+    assert r.stream_names().len() == 3
+    assert r.has_stream("count")
+    match r.describe(user_ctx("ana", ["admin"])) {
+        .Ok(value) => {
+            let streams = (value.get("streams") ?? v_list([])).as_list() ?? []
+            assert streams.len() == 3
+            assert encode(value).contains("\"kind\":\"subscription\"")
+            assert encode(value).contains("\"kind\":\"upload\"")
+        }
+        .Err(_) => assert false,
+    }
+    // Stubs fail closed instead of silently omitting stream procedures.
+    match gen_js_client(r) { .Ok(_) => assert false, .Err(_) => {} }
+    match gen_ts_client(r) { .Ok(_) => assert false, .Err(_) => {} }
+    match gen_blood_client(r, "demo_client") { .Ok(_) => assert false, .Err(_) => {} }
+    match gen_python_client(r) { .Ok(_) => assert false, .Err(_) => {} }
+}
