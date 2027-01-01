@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2027-01-01
+
+### Changed
+
+- Workspace toolchain pin moved from Blood 0.0.28 to Blood 0.0.29; package patch version bumped for the 0.0.29 retest. SHA256SUMS regenerated (workflow file excluded; it is landed separately).
+
 ## [0.2.0] - 2027-01-01
 
 - Audit fixes: UTF-8-boundary-safe slicing in codegen name shaping
